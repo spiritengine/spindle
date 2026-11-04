@@ -1,4 +1,4 @@
-# managed-by: spindle install-service (spindle 1.2.0)
+# managed-by: spindle install-service (spindle 2.0.0)
 #
 # Reference copy of the unit `spindle install-service` generates. Prefer the
 # command - it fills in the real paths, port, and PATH for your system:
@@ -10,19 +10,17 @@
 #   cp examples/spindle.service ~/.config/systemd/user/spindle.service
 #   # Edit ExecStart to the output of `which spindle`
 #   # Edit the PATH below - see the note on it
-#   # If you edit anything else, DROP the marker line at the top: it tells
-#   # install-service the file is its own to replace. Without it, install-service
-#   # refuses unless you pass --force, and --force backs the file up first.
+#   # If you edit anything else, DROP the marker line at the top (see below).
 #   systemctl --user daemon-reload
 #   systemctl --user enable spindle
 #   systemctl --user start spindle
 #   spindle doctor        # confirms the service is this install and can see the harnesses
 #
-# The marker line at the top is what tells `install-service` this file is its
-# own and may be replaced. Keep it if you want spindle to keep this unit up to
-# date; remove it if you have customized the file and want spindle to leave it
-# alone. Either way nothing is destroyed: replacing an unmarked file requires
-# --force and writes a timestamped backup beside it first.
+# The marker line at the top only changes what `install-service` says about
+# this file. It never replaces an existing unit without --force, and with
+# --force it writes a timestamped backup beside the file first, marker or not.
+# Keep the marker while the file is as generated; drop it once you customize
+# the file, so the next --force names it as yours rather than spindle's.
 
 [Unit]
 Description=Spindle MCP Server (spindle, port 8002)

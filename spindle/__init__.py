@@ -14040,20 +14040,12 @@ def _doctor_run(
     }
 
 
-# Marker written into every generated unit/plist. `install-service` refuses to
-# overwrite a service file that lacks it, even with --force: a hand-written unit
-# (or another tool's) is not ours to clobber, and clobbering the one already
-# serving a machine's spools is not a recoverable mistake.
+# Marker written into every generated unit/plist. It only changes what
+# `install-service` reports about an existing file ("was not written by
+# spindle" versus "is being regenerated"): an existing file is replaced only
+# with --force, and every replace backs the old file up first, marked or not
+# (see _backup_service_file for why ownership cannot decide that).
 SERVICE_MARKER = "managed-by: spindle install-service"
-
-
-# Fingerprints of the service files spindle wrote BEFORE it started marking them
-# (<= 1.1.0). Without these, upgrading would be a dead end: the old unit has no
-# marker, so `install-service --force` would refuse to replace spindle's own
-# file. Each fingerprint is a line only the generator emits — the 1.1.0 unit's
-# literal `%h` PATH, and the 1.1.0 plist's fixed label plus its portless
-# ExecStart. A hand-written unit for the same service does not carry them (the
-# whole point is to keep refusing those).
 
 
 def _service_file_is_marked(path: Path) -> bool:

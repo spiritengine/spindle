@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- managed-by: spindle install-service (spindle 1.2.0). Reference copy of the
+<!-- managed-by: spindle install-service (spindle 2.0.0). Reference copy of the
      agent the command generates on macOS. See examples/README.md before
-     installing this by hand. Keep this marker line: install-service refuses to
-     overwrite a service file spindle did not write, and this is how it knows
-     its own. (No double hyphens in this comment: XML forbids them, and a plist
-     that will not parse is a service that will not load.) -->
+     installing this by hand. The marker only changes what install-service
+     says: it replaces an existing agent only with force, and backs it up
+     first either way. Drop the marker once you customize this file. (No double
+     hyphens in this comment: XML forbids them, and a plist that will not parse
+     is a service that will not load.) -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
