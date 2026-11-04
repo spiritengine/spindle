@@ -1578,6 +1578,40 @@ def _read_archived_spool(spool_id: str) -> Optional[dict]:
     return record if isinstance(record, dict) else None
 
 
+def _read_spool_capture_lines(spool_id: str, suffix: str) -> Optional[list]:
+    """A spool's capture as lines, from beside its record wherever that is; None when it has none.
+
+    The location is chosen before the file is opened, so a move or restore of
+    the spool in between can take the file away; a miss chooses again once
+    before it is believed. Other read errors propagate.
+    """
+    for _attempt in range(2):
+        try:
+            with open(_spool_artifact_path(spool_id, suffix), "r") as f:
+                return f.readlines()
+        except FileNotFoundError:
+            continue
+    return None
+
+
+def _archive_holds_spool_id(spool_id: str) -> bool:
+    """Whether anything is archived under this ID (a readable record or not)."""
+    directory = _archived_spool_dir(spool_id)
+    return directory is not None and os.path.lexists(directory)
+
+
+def _spool_id_taken(spool_id: str) -> bool:
+    """Whether a new spool must not take this ID: a live record or an archived spool holds it.
+
+    Spool IDs are random and records are kept for good, so a new launch can
+    draw the ID of an archived spool, which has no file in the live store.
+    Every path that creates a record asks this under the ID's record lock,
+    which a restore also holds, so an archived spool is never shadowed by, or
+    merged with, a different spool that drew its ID.
+    """
+    return os.path.lexists(_get_spool_path(spool_id)) or _archive_holds_spool_id(spool_id)
+
+
 def _spool_artifact_path(spool_id: str, suffix: str) -> Path:
     """Where to read one of a spool's files: beside its live record, else in its archive directory."""
     live = SPINDLE_DIR / f"{spool_id}{suffix}"
@@ -1601,7 +1635,14 @@ def _write_spool(spool_id: str, data: dict) -> None:
     # the authoritative episode.  They may never lower or remove that episode.
     try:
         current = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError, TypeError):
+    except FileNotFoundError:
+        current = None
+        # Writing would create a record. If an archived spool holds this ID,
+        # that record would hide it, so this is a different spool that drew
+        # the same ID (or a writer that missed the archive): refuse.
+        if _archive_holds_spool_id(spool_id):
+            raise FileExistsError(f"spool ID {spool_id!r} belongs to an archived spool")
+    except (OSError, json.JSONDecodeError, TypeError):
         current = None
     current_episode = current.get("owner_episode") if isinstance(current, dict) else None
     incoming_episode = data.get("owner_episode")
@@ -3106,10 +3147,7 @@ def _try_reserve_slot_and_create(
                     return False, f"Error: Could not lock spool record for {spool_id}"
                 # An archived spool still owns its ID: lookups would otherwise
                 # answer for two different spools.
-                archived_dir = _archived_spool_dir(spool_id)
-                if os.path.lexists(_get_spool_path(spool_id)) or (
-                    archived_dir is not None and os.path.lexists(archived_dir)
-                ):
+                if _spool_id_taken(spool_id):
                     return False, f"Error: Spool ID '{spool_id}' is already occupied"
 
                 unhealthy = _store_health_failures()
@@ -4485,6 +4523,12 @@ def _cleanup_old_spools() -> None:
 # Lookups on behalf of callers (_lookup_spool) read the live store first and
 # then the archive, so an archived spool answers exactly as a kept one.
 #
+# An archived spool keeps its ID. Every path that creates a record (the slot
+# reservation and the Codex refusal record) treats an archived ID as taken
+# (_spool_id_taken, under the ID's record lock), _write_spool refuses to create
+# a record over one, and a restore merges a live and an archived record only
+# when they are the same spool (_same_spool); otherwise both are kept.
+#
 # A move needs no journal to survive a crash. Every file is hard-linked into
 # a staging directory, the record last; the staging directory is renamed into
 # place only after it is durable (the commit); then the live record is
@@ -4514,6 +4558,10 @@ _ARCHIVED_SPOOL_SUFFIXES = (".stdout", ".stderr", ".exit", ".prompt", ".process"
 class _ArchiveRefused(Exception):
     """A spool cannot be archived now; the message says why."""
 
+
+# Why a live record cannot be archived when the archive already holds a
+# different spool (or an unreadable copy) under its ID: both are kept.
+_ARCHIVE_SLOT_TAKEN = "the archive holds a different spool, or an unreadable copy, under this ID"
 
 # Starts the reason _archive_settled_spool gives when the filesystem failed
 # rather than the record being unsettled. A pass stops at the first one, so a
@@ -4800,6 +4848,31 @@ def _retire_archived_copy(spool_id: str) -> None:
     _discard_tree(retired)
 
 
+def _same_spool(live_record: Path, archived_record: Path) -> bool:
+    """Whether a live record and an archived one under the same ID are one spool.
+
+    A move or restore stopped part way leaves one file in both places (the same
+    inode), and a writer may since have rewritten the live copy; every rewrite
+    keeps the record's created_at. A different spool that took the ID has its
+    own. Without a created_at on both sides there is no proof, and the answer
+    is no: keeping both is always safe, merging two spools never is.
+    """
+    if _same_file(live_record, archived_record):
+        return True
+    records = []
+    for path in (live_record, archived_record):
+        try:
+            with open(path, encoding="utf-8") as f:
+                records.append(json.load(f))
+        except (OSError, ValueError):
+            return False
+    live, archived = records
+    if not (isinstance(live, dict) and isinstance(archived, dict)):
+        return False
+    created = archived.get("created_at")
+    return bool(created) and live.get("created_at") == created and live.get("id") == archived.get("id")
+
+
 def _restore_archived_spool(spool_id: str) -> bool:
     """Bring an archived spool back into the live store; True if one was restored.
 
@@ -4814,6 +4887,12 @@ def _restore_archived_spool(spool_id: str) -> bool:
         return False
     archived_record = archived / f"{spool_id}.json"
     if not os.path.lexists(archived_record):
+        return False
+    live_record = _get_spool_path(spool_id)
+    if os.path.lexists(live_record) and not _same_spool(live_record, archived_record):
+        # A different spool holds the ID in the live store (only a Spindle that
+        # predates the archive creates one without checking it). Merging would
+        # attach one spool's files to the other and retire the archived one.
         return False
     touched = {SPINDLE_DIR}
     for entry in os.scandir(archived):
@@ -4851,7 +4930,7 @@ def _archive_settled_spool_locked(spool_id: str) -> Optional[str]:
             return "no live record"
         _restore_archived_spool(spool_id)
         if os.path.lexists(_spool_archive_root() / spool_id):
-            return "an archived copy without a record is in the way"
+            return _ARCHIVE_SLOT_TAKEN
     cutoff_ns = _archive_grace_cutoff_ns()
     refusal, record, stamp = _read_live_record_for_archive(spool_id)
     if refusal:
@@ -4904,7 +4983,11 @@ def _archive_precheck(spool_id: str) -> Optional[str]:
     record that passes is decided afresh under its guards. A spool with an
     archived copy goes straight to the guarded path, which settles the copy.
     """
-    if os.path.lexists(_spool_archive_root() / spool_id):
+    archived = _spool_archive_root() / spool_id
+    if os.path.lexists(archived):
+        live_record = _get_spool_path(spool_id)
+        if os.path.lexists(live_record) and not _same_spool(live_record, archived / live_record.name):
+            return _ARCHIVE_SLOT_TAKEN
         return None
     refusal, record, stamp = _read_live_record_for_archive(spool_id)
     if refusal:
@@ -6922,16 +7005,16 @@ def _spool_peek_sync(spool_id: str, lines: int = 50) -> str:
     if not spool:
         return _unknown_spool_error(spool_id)
 
-    stdout_path = _spool_artifact_path(spool_id, ".stdout")
-    if not stdout_path.exists():
+    try:
+        all_lines = _read_spool_capture_lines(spool_id, ".stdout")
+    except Exception as e:
+        return f"Error reading output: {e}"
+    if all_lines is None:
         message = f"No output yet for spool {spool_id}"
         detail = _provider_lifecycle_detail(spool)
         return message + (f"\n{detail}" if detail else "")
 
     try:
-        with open(stdout_path, "r") as f:
-            all_lines = f.readlines()
-
         if not all_lines:
             message = f"Output file exists but is empty for spool {spool_id}"
             detail = _provider_lifecycle_detail(spool)
@@ -8098,8 +8181,6 @@ async def spool_peek(spool_id: str, lines: int = 50) -> str:
     if not spool:
         return _unknown_spool_error(spool_id)
 
-    stdout_path = _spool_artifact_path(spool_id, ".stdout")
-
     def _bg_task_summary() -> Optional[str]:
         """Return a bg-task fallback string if tasks exist, else None."""
         if spool.get("harness", "claude-code") != "claude-code":
@@ -8121,7 +8202,11 @@ async def spool_peek(spool_id: str, lines: int = 50) -> str:
             )
         return "[spool %s - main output empty, showing bg tasks]\n%s" % (spool_id, "\n".join(task_lines))
 
-    if not stdout_path.exists():
+    try:
+        all_lines = _read_spool_capture_lines(spool_id, ".stdout")
+    except Exception as e:
+        return f"Error reading output: {e}"
+    if all_lines is None:
         fallback = _bg_task_summary()
         if fallback:
             detail = _provider_lifecycle_detail(spool)
@@ -8131,9 +8216,6 @@ async def spool_peek(spool_id: str, lines: int = 50) -> str:
         return message + (f"\n{detail}" if detail else "")
 
     try:
-        with open(stdout_path, "r") as f:
-            all_lines = f.readlines()
-
         if not all_lines:
             fallback = _bg_task_summary()
             if fallback:
@@ -10121,7 +10203,7 @@ def _persist_codex_sandbox_refusal(
                 raise OSError("spool record lock unavailable before final refusal publication")
             if session_id is None:
                 path = _get_spool_path(spool_id)
-                if os.path.lexists(path):
+                if _spool_id_taken(spool_id):
                     raise OSError("fresh sandbox refusal spool ID is already occupied")
                 refusal_state = "fresh"
             else:

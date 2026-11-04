@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -905,6 +906,223 @@ def test_records_that_stay_live_for_record_level_reasons_cost_no_lock_and_no_pro
     monkeypatch.setattr(spindle, "_spool_lock", lambda *args, **kwargs: pytest.fail("locked"))
     monkeypatch.setattr(spindle, "_spool_holds_capacity", lambda spool: pytest.fail("probed"))
     assert spindle._archive_settled_spools() == 0
+
+
+# --- an archived spool keeps its ID (fell r2, finding-20261104-1ml7) ---------------
+#
+# Spool IDs are eight random hex digits, and records are kept for good, so a
+# new launch can draw an archived spool's ID. Every path that creates a record
+# must treat that ID as taken, and nothing may merge two different spools.
+
+COLLIDING_UUID = uuid.UUID("abcdef12-1234-4567-8123-123456789abc")
+
+
+def collide(monkeypatch):
+    monkeypatch.setattr(spindle.uuid, "uuid4", lambda: COLLIDING_UUID)
+
+
+def archived_original(sid: str, **fields) -> tuple[dict, dict]:
+    record = legacy(sid, **fields)
+    archive(sid)
+    return record, tree_bytes(archived_dir(sid), sid)
+
+
+def codex_ready(monkeypatch, refusal=None):
+    monkeypatch.setattr(spindle, "_resolve_codex_binary", lambda *args, **kwargs: "/fake/codex")
+    monkeypatch.setattr(spindle, "_codex_cli_version", lambda *args, **kwargs: "test")
+    monkeypatch.setattr(spindle, "_codex_auth_mode", lambda *args, **kwargs: "unknown")
+    monkeypatch.setattr(spindle, "_codex_sandbox_refusal", lambda *args, **kwargs: refusal)
+
+
+def launch_claude_spin(tmp_path, monkeypatch):
+    return spindle._spin_sync("p", "careful", False, None, str(tmp_path), None, None, None, None, True, None)
+
+
+def launch_claude_respin(tmp_path, monkeypatch):
+    legacy("claude-original", days=0, session_id="claude-session", working_dir=str(tmp_path))
+    return spindle._respin_sync("claude-original", "next")
+
+
+def launch_retry(tmp_path, monkeypatch):
+    legacy("retry-original", days=0, working_dir=str(tmp_path), permission="careful")
+    return asyncio.run(tool("spool_retry")("retry-original"))
+
+
+def launch_codex_spin(tmp_path, monkeypatch):
+    codex_ready(monkeypatch)
+    return spindle._codex_spin_sync("p", str(tmp_path), None, "workspace-write", None, None, None, permission="careful")
+
+
+def launch_codex_respin(tmp_path, monkeypatch):
+    codex_ready(monkeypatch)
+    original = legacy(
+        "codex-original",
+        days=0,
+        harness="codex",
+        session_id="thread-1",
+        sandbox="workspace-write",
+        permission="careful",
+        working_dir=str(tmp_path),
+    )
+    return spindle._codex_respin_sync("thread-1", "next", original)
+
+
+def launch_gemini_spin(tmp_path, monkeypatch):
+    return spindle._gemini_spin_sync("p", str(tmp_path), None, None, None, None, None)
+
+
+def launch_gemini_respin(tmp_path, monkeypatch):
+    original = legacy("gemini-original", days=0, harness="gemini", session_id="g-1", working_dir=str(tmp_path))
+    return spindle._gemini_respin_sync("g-1", "next", original)
+
+
+def launch_kimi_spin(tmp_path, monkeypatch):
+    return spindle._kimi_spin_sync("p", str(tmp_path), None, None, None, None, None, permission="full")
+
+
+def launch_kimi_respin(tmp_path, monkeypatch):
+    original = legacy(
+        "kimi-original", days=0, harness="kimi", session_id="k-1", working_dir=str(tmp_path), permission="full"
+    )
+    return spindle._kimi_respin_sync("k-1", "next", original)
+
+
+# triage launches through _spin_sync, whose ID path claude_spin covers; the
+# triage tool itself has failed with a TypeError since e80a40a (it omits
+# _spin_sync's env argument), on master too, so it cannot be driven here.
+RESERVING_LAUNCHES = {
+    "claude_spin": ("abcdef12", launch_claude_spin),
+    "claude_respin": ("abcdef12", launch_claude_respin),
+    "retry": ("abcdef12", launch_retry),
+    "codex_spin": ("codex-abcdef12", launch_codex_spin),
+    "codex_respin": ("codex-abcdef12", launch_codex_respin),
+    "gemini_spin": ("gemini-abcdef12", launch_gemini_spin),
+    "gemini_respin": ("gemini-abcdef12", launch_gemini_respin),
+    "kimi_spin": ("kimi-abcdef12", launch_kimi_spin),
+    "kimi_respin": ("kimi-abcdef12", launch_kimi_respin),
+}
+
+
+@pytest.mark.parametrize("path", sorted(RESERVING_LAUNCHES))
+def test_every_launch_path_refuses_an_archived_spools_id(path, tmp_path, monkeypatch):
+    sid, launch = RESERVING_LAUNCHES[path]
+    record, files = archived_original(sid, harness=sid.partition("-")[0] if "-" in sid else "claude-code")
+    collide(monkeypatch)
+    answer = launch(tmp_path, monkeypatch)
+    assert f"Spool ID '{sid}' is already occupied" in answer, answer
+    assert not spindle._get_spool_path(sid).exists()
+    assert spindle._lookup_spool(sid) == record
+    assert tree_bytes(archived_dir(sid), sid) == files
+
+
+def refused_codex_spin(tmp_path, monkeypatch):
+    codex_ready(monkeypatch, refusal="admission refused")
+    return spindle._codex_spin_sync("p", str(tmp_path), None, "workspace-write", None, None, None, permission="careful")
+
+
+def refused_codex_respin(tmp_path, monkeypatch):
+    codex_ready(monkeypatch, refusal="admission refused")
+    original = legacy(
+        "codex-original",
+        days=0,
+        harness="codex",
+        session_id="thread-1",
+        sandbox="workspace-write",
+        permission="careful",
+        working_dir=str(tmp_path),
+    )
+    return spindle._codex_respin_sync("thread-1", "next", original)
+
+
+@pytest.mark.parametrize("refuse", [refused_codex_spin, refused_codex_respin], ids=["spin", "respin"])
+def test_a_refused_codex_launch_never_claims_an_archived_spools_id(refuse, tmp_path, monkeypatch):
+    # The refusal record is created before any reservation; on a collision it
+    # used to hide the archived spool, and later replace it for good.
+    sid = "codex-abcdef12"
+    record, files = archived_original(sid, harness="codex", result="the original result")
+    collide(monkeypatch)
+    answer = refuse(tmp_path, monkeypatch)
+    assert answer.startswith("Error: admission refused (")
+    assert f"(spool {sid})" not in answer
+    assert "occupied" in answer
+    assert not spindle._get_spool_path(sid).exists()
+    assert spindle._unspool_sync(sid) == "the original result"
+    for _ in range(2):
+        spindle._archive_settled_spools()
+    assert tree_bytes(archived_dir(sid), sid) == files
+
+
+def test_a_writer_never_creates_a_record_over_an_archived_spool():
+    record, files = archived_original("taken")
+    with pytest.raises(FileExistsError):
+        spindle._write_spool("taken", {"id": "taken", "status": "pending"})
+    assert not spindle._get_spool_path("taken").exists()
+    assert spindle._lookup_spool("taken") == record
+    assert tree_bytes(archived_dir("taken"), "taken") == files
+
+
+def test_an_archived_spool_is_never_replaced_by_a_different_spool_with_its_id(monkeypatch):
+    # Only a Spindle older than the archive reserves without checking it, but
+    # a record it creates must still never cost the archived spool its files.
+    record, files = archived_original("shared", result="the original result")
+    other = {
+        "id": "shared",
+        "status": "error",
+        "error": "a different spool",
+        "created_at": datetime.now().isoformat(),
+    }
+    spindle._get_spool_path("shared").write_text(json.dumps(other))
+    spindle._get_output_path("shared").write_text("the other spool's output")
+    age_spool("shared")
+    with spindle._spool_lock("shared"):
+        assert spindle._restore_archived_spool("shared") is False
+    assert "different spool" in spindle._archive_settled_spool("shared")
+    for _ in range(2):
+        spindle._archive_settled_spools()
+    monkeypatch.setattr(spindle, "SPOOL_RETENTION_HOURS", 24)
+    spindle._cleanup_old_spools()  # the original is 30 days old, but a live record holds the ID
+    assert tree_bytes(archived_dir("shared"), "shared") == files
+    assert spindle._read_archived_spool("shared") == record
+    assert json.loads(spindle._get_spool_path("shared").read_text()) == other
+    assert spindle._get_output_path("shared").read_text() == "the other spool's output"
+
+
+def test_a_copy_left_in_both_places_by_a_stopped_move_is_still_settled():
+    # The sameness test must not block the ordinary recovery: same inode.
+    record = legacy("stopped")
+    files = tree_bytes(store(), "stopped")
+    real_unlink = os.unlink
+
+    def stop_before_record_unlink(path, *args, **kwargs):
+        if Path(path) == spindle._get_spool_path("stopped"):
+            raise SimulatedCrash("before unlinking the live record")
+        return real_unlink(path, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "unlink", stop_before_record_unlink)
+        with pytest.raises(SimulatedCrash):
+            spindle._archive_settled_spool("stopped")
+    assert spindle._archive_settled_spool("stopped") is None
+    assert_settled_in_archive("stopped", record, files)
+
+
+@pytest.mark.parametrize("public", [False, True])
+def test_peek_reresolves_a_capture_that_moved_after_its_path_was_chosen(monkeypatch, public):
+    legacy("moving")
+    archive("moving")
+    real = spindle._spool_artifact_path
+    stale = []
+
+    def chosen_before_the_move(sid, suffix):
+        if not stale:
+            stale.append(suffix)
+            return spindle.SPINDLE_DIR / f"{sid}{suffix}"  # the live path, as before the move
+        return real(sid, suffix)
+
+    monkeypatch.setattr(spindle, "_spool_artifact_path", chosen_before_the_move)
+    answer = asyncio.run(tool("spool_peek")("moving", lines=1)) if public else spindle._spool_peek_sync("moving")
+    assert stale
+    assert "line two" in answer, answer
 
 
 # --- who moves records, and how much per pass ------------------------------------
