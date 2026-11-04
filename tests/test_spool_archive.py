@@ -1,0 +1,986 @@
+"""Settled spool records move into an archive the full-store scans do not read.
+
+issue-20261104-bvs8: records are kept indefinitely, and _count_running,
+_recovery_pass, _store_supervision_required and _find_spool_by_session read
+every record in the live store, so their cost grew with history. A settled
+record (finished, owing nothing, holding nothing, unchanged for the grace
+period) now moves with its files into SPINDLE_DIR/archive/<id>/. Lookups by ID
+fall back to the archive, so callers see an archived spool exactly as a kept
+one; the scans read only the live store. The invariant is written out beside
+SPOOL_ARCHIVE_AFTER_SECONDS in spindle/__init__.py.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+import spindle
+import spindle.owner_episode_convergence as convergence
+from spindle.namespace_owner import mailbox_guard
+from tests.owner_convergence_fixtures import ORIGINS, build_scenario, converge_to_fixed_point
+
+BY_EVIDENCE = {row.evidence: row for row in ORIGINS}
+OLD_DAYS = 8
+SUFFIXES = (".json", ".stdout", ".stderr", ".exit", ".prompt", ".process") + tuple(
+    spindle.namespace_owner.OWNER_ARTIFACT_SUFFIXES
+)
+PENDING_OBLIGATION = {
+    "format": "spindle.owner-convergence/1",
+    "obligations": {
+        "natural_transcript": {
+            "kind": "natural_transcript",
+            "idempotency_key": "1/transcript/example",
+            "intent": {},
+            "progress": "pending",
+            "completion": None,
+            "error": "OSError: transient write failure",
+        }
+    },
+}
+
+
+@pytest.fixture(autouse=True)
+def no_settle_margin(monkeypatch):
+    # Archiving applies the supervisor's settled-record test, which includes a
+    # two-second margin on the file's ctime; a test's files are seconds old by
+    # ctime whatever their backdated mtime. The margin has its own tests.
+    monkeypatch.setattr(spindle, "SUPERVISOR_SETTLE_MARGIN_NS", 0)
+
+
+class SimulatedCrash(BaseException):
+    """The process dies here: no cleanup handler for ordinary errors runs."""
+
+
+def tool(name):
+    obj = getattr(spindle, name)
+    return getattr(obj, "fn", obj)
+
+
+def store() -> Path:
+    return Path(spindle.SPINDLE_DIR)
+
+
+def archived_dir(sid: str) -> Path:
+    return store() / "archive" / sid
+
+
+def age(path: Path, days: float = OLD_DAYS) -> None:
+    """Backdate a file or tree. Archiving keys on mtime, which a test can set."""
+    when = time.time() - days * 86400
+    if path.is_dir() and not path.is_symlink():
+        for child in path.rglob("*"):
+            os.utime(child, (when, when), follow_symlinks=False)
+    os.utime(path, (when, when), follow_symlinks=False)
+
+
+def live_artifacts(sid: str) -> list[Path]:
+    return [store() / f"{sid}{suffix}" for suffix in SUFFIXES if os.path.lexists(store() / f"{sid}{suffix}")]
+
+
+def age_spool(sid: str, days: float = OLD_DAYS) -> None:
+    for path in live_artifacts(sid):
+        age(path, days)
+
+
+def tree_bytes(root: Path, sid: str) -> dict:
+    """Every file of one spool under *root*, by relative name, with its bytes."""
+    files = {}
+    for suffix in SUFFIXES:
+        path = root / f"{sid}{suffix}"
+        if path.is_dir():
+            for child in sorted(path.rglob("*")):
+                if child.is_file():
+                    files[str(child.relative_to(root))] = child.read_bytes()
+        elif path.is_file():
+            files[path.name] = path.read_bytes()
+    return files
+
+
+def authoritative_files(sid: str) -> dict:
+    """The files a reader sees: beside the live record, else in the archive."""
+    if spindle._get_spool_path(sid).exists():
+        return tree_bytes(store(), sid)
+    return tree_bytes(archived_dir(sid), sid)
+
+
+def legacy(sid: str, *, days: float = OLD_DAYS, **fields) -> dict:
+    record = {
+        "id": sid,
+        "status": "complete",
+        "result": f"result of {sid}\nsecond line",
+        "prompt": f"prompt of {sid}",
+        "created_at": (datetime.now() - timedelta(days=30)).isoformat(),
+        "session_id": f"session-{sid}",
+        "harness": "claude-code",
+        **fields,
+    }
+    spindle._write_spool(sid, record)
+    spindle._get_output_path(sid).write_text(f"stdout of {sid}\nline two\n")
+    spindle._get_stderr_path(sid).write_text(f"stderr of {sid}")
+    spindle._get_exit_path(sid).write_text("0")
+    if days:
+        age_spool(sid, days)
+    return spindle._read_spool(sid)
+
+
+@pytest.fixture
+def episode(episode_store):
+    """A converged owner episode with real lock inode and a settled mailbox request."""
+
+    def make(sid: str, *, days: float = OLD_DAYS) -> dict:
+        build_scenario(episode_store, BY_EVIDENCE["natural"], spool_id=sid, with_handle=False, extra_request="cancel")
+        converge_to_fixed_point(sid)
+        if days:
+            age_spool(sid, days)
+        return spindle._read_spool(sid)
+
+    return make
+
+
+def archive(sid: str) -> None:
+    assert spindle._archive_settled_spool(sid) is None
+    assert not spindle._get_spool_path(sid).exists()
+    assert (archived_dir(sid) / f"{sid}.json").exists()
+
+
+# --- what moves ------------------------------------------------------------
+
+
+def test_a_settled_legacy_record_moves_with_its_captures():
+    record = legacy("plain")
+    before = tree_bytes(store(), "plain")
+    archive("plain")
+    assert live_artifacts("plain") == []
+    assert tree_bytes(archived_dir("plain"), "plain") == before
+    assert spindle._lookup_spool("plain") == record
+    # The record lock stays where every locker opens it.
+    assert not (archived_dir("plain") / "plain.lock").exists()
+
+
+def test_a_converged_owner_episode_moves_with_its_owner_artifacts_and_mailbox(episode):
+    record = episode("owned")
+    before = tree_bytes(store(), "owned")
+    assert "owned.process-owner" in before and "owned.journal-guard" in before
+    assert any(name.startswith("owned.control-mailbox/") for name in before)
+    lock_inode = os.stat(store() / "owned.process-owner").st_ino
+    archive("owned")
+    assert live_artifacts("owned") == []
+    assert tree_bytes(archived_dir("owned"), "owned") == before
+    # Hard links: the ownership lock keeps the inode its episode records.
+    assert os.stat(archived_dir("owned") / "owned.process-owner").st_ino == lock_inode
+    assert spindle._lookup_spool("owned") == record
+    # Transcripts stay in transcripts/, which no scan reads.
+    assert spindle._get_transcript_path("owned").exists()
+
+
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        ({"status": "pending"}, "not finished"),
+        ({"status": "running"}, "not finished"),
+        ({"status": "paused"}, "not finished"),
+        ({"owner_convergence": PENDING_OBLIGATION}, "owes owner duties"),
+        ({"process_group_cleanup_warning": "group 4242 may survive"}, "process group cleanup"),
+        ({"shard_cleanup_preserved": True}, "shard cleanup"),
+        ({"shard_cleanup_pending": True}, "shard cleanup"),
+        ({"shard": {"worktree_path": "/nonexistent/wt", "merge_in_progress": True}}, "shard merge in progress"),
+        ({"shard": {"worktree_path": "/nonexistent/wt", "merge_failed": True}}, "shard merge failed"),
+        ({"shard": {"worktree_path": "/nonexistent/wt", "abandon_in_progress": True}}, "shard abandon in progress"),
+        ({"shard": {"worktree_path": "/nonexistent/wt", "startup_failure_preserved": True}}, "shard startup failure"),
+        ({"shard": "not a mapping"}, "shard record malformed"),
+        ({"id": "someone-else"}, "id does not match"),
+    ],
+    ids=lambda value: value if isinstance(value, str) else None,
+)
+def test_each_unsettled_shape_stays_live(fields, reason):
+    legacy("subject", **fields)
+    before = tree_bytes(store(), "subject")
+    refusal = spindle._archive_settled_spool("subject")
+    assert refusal is not None and reason in refusal
+    assert tree_bytes(store(), "subject") == before
+    assert not archived_dir("subject").exists()
+
+
+def test_a_record_without_an_id_stays_live():
+    legacy("anonymous")
+    record = spindle._read_spool("anonymous")
+    del record["id"]
+    spindle._get_spool_path("anonymous").write_text(json.dumps(record))
+    age_spool("anonymous")
+    assert "id does not match" in spindle._archive_settled_spool("anonymous")
+    assert spindle._get_spool_path("anonymous").exists()
+
+
+def test_a_shard_worktree_still_on_disk_stays_live(tmp_path):
+    worktree = tmp_path / "worktrees" / "subject"
+    worktree.mkdir(parents=True)
+    legacy("subject", shard={"worktree_path": str(worktree), "branch_name": "shard-subject"})
+    assert "worktree still exists" in spindle._archive_settled_spool("subject")
+    assert spindle._get_spool_path("subject").exists()
+
+
+@pytest.mark.parametrize(
+    "shard",
+    [
+        {"worktree_path": "/nonexistent/merged", "merged": True},
+        {"worktree_path": "/nonexistent/abandoned", "abandoned": True},
+        {"worktree_path": "/nonexistent/removed-outside-spindle"},
+    ],
+)
+def test_a_resolved_or_removed_shard_does_not_hold_a_record_live(shard):
+    legacy("subject", shard=shard)
+    archive("subject")
+
+
+def test_a_record_written_inside_the_grace_period_stays_live():
+    legacy("fresh", days=0)
+    assert "grace period" in spindle._archive_settled_spool("fresh")
+    assert spindle._get_spool_path("fresh").exists()
+
+
+def test_a_capture_written_inside_the_grace_period_keeps_the_record_live():
+    legacy("late-output")
+    spindle._get_stderr_path("late-output").write_text("written just now")
+    assert "grace period" in spindle._archive_settled_spool("late-output")
+    assert spindle._get_spool_path("late-output").exists()
+
+
+def test_a_file_that_is_not_regular_keeps_the_record_live(tmp_path):
+    legacy("linked")
+    target = tmp_path / "elsewhere"
+    target.write_text("outside the store")
+    spindle._get_output_path("linked").unlink()
+    spindle._get_output_path("linked").symlink_to(target)
+    assert "not a regular file" in spindle._archive_settled_spool("linked")
+    assert spindle._get_spool_path("linked").exists()
+    assert spindle._get_output_path("linked").is_symlink()
+
+
+def test_json_that_is_not_a_spool_record_is_never_archived():
+    path = store() / "export.json"
+    path.write_text(json.dumps([{"id": "a"}, {"id": "b"}]))
+    age(path)
+    assert "not a spool record" in spindle._archive_settled_spool("export")
+    corrupt = store() / "corrupt.json"
+    corrupt.write_text("{not json")
+    age(corrupt)
+    assert "not a spool record" in spindle._archive_settled_spool("corrupt")
+    assert path.exists() and corrupt.exists()
+
+
+def test_a_status_only_terminal_is_never_archived(episode):
+    record = episode("status-only")
+    record.pop("terminal_origin")
+    spindle._write_spool("status-only", record)
+    age_spool("status-only")
+    refusal = spindle._archive_settled_spool("status-only")
+    assert refusal is not None and ("status-only" in refusal or "owes owner duties" in refusal)
+    assert spindle._get_spool_path("status-only").exists()
+
+
+def test_a_record_holding_capacity_is_never_archived(episode, episode_store):
+    episode("held")
+    episode_store.hold_lock("held")
+    assert "holds capacity" in spindle._archive_settled_spool("held")
+    assert spindle._get_spool_path("held").exists()
+
+
+def test_unreleased_ownership_is_never_archived():
+    legacy("unproven")
+    identity = spindle._get_owner_identity_path("unproven")
+    identity.write_text("{not an identity")
+    age(identity)
+    assert "ownership" in spindle._archive_settled_spool("unproven")
+    assert spindle._get_spool_path("unproven").exists()
+
+
+def test_a_process_handle_in_this_process_keeps_the_record_live(monkeypatch):
+    legacy("handled")
+    monkeypatch.setitem(spindle._PROC_HANDLES, "handled", object())
+    assert "process handle" in spindle._archive_settled_spool("handled")
+
+
+def test_a_busy_record_lock_or_mailbox_guard_defers_the_move():
+    legacy("busy")
+    with spindle._spool_lock("busy") as acquired:
+        assert acquired
+        assert "record lock busy" in spindle._archive_settled_spool("busy")
+    with mailbox_guard(spindle.SPINDLE_DIR, "busy"):
+        assert "mailbox guard busy" in spindle._archive_settled_spool("busy")
+    age_spool("busy")
+    archive("busy")
+
+
+# --- crashes ---------------------------------------------------------------
+
+MUTATIONS = ("link", "rename", "replace", "unlink", "mkdir", "rmdir", "fsync")
+
+
+def crash_at(step: int, operation) -> bool:
+    """Run *operation*, dying at its *step*-th filesystem mutation; True if it died."""
+    seen = {"count": 0}
+    real = {name: getattr(os, name) for name in MUTATIONS}
+
+    def guarded(name):
+        def call(*args, **kwargs):
+            seen["count"] += 1
+            if seen["count"] == step:
+                raise SimulatedCrash(f"{name} at step {step}")
+            return real[name](*args, **kwargs)
+
+        return call
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name in MUTATIONS:
+            patch.setattr(os, name, guarded(name))
+        try:
+            operation()
+        except SimulatedCrash:
+            return True
+    return False
+
+
+def assert_whole(sid: str, record: dict, files: dict) -> None:
+    """Readable from one place with every file intact; never two live records."""
+    assert spindle._lookup_spool(sid) == record
+    assert authoritative_files(sid) == files
+    assert [spool.get("id") for spool in spindle._list_spools()].count(sid) <= 1
+
+
+def assert_settled_in_archive(sid: str, record: dict, files: dict) -> None:
+    assert spindle._lookup_spool(sid) == record
+    assert not spindle._get_spool_path(sid).exists()
+    assert live_artifacts(sid) == []
+    assert tree_bytes(archived_dir(sid), sid) == files
+    work = store() / ".archive-work"
+    assert not work.exists() or list(work.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["legacy", "episode"])
+def test_a_crash_at_every_step_of_a_move_loses_nothing(kind, episode):
+    make = legacy if kind == "legacy" else episode
+    step = 0
+    while True:
+        step += 1
+        sid = f"move{step}"
+        record = make(sid)
+        files = tree_bytes(store(), sid)
+        if not crash_at(step, lambda: spindle._archive_settled_spool(sid)):
+            break
+        assert_whole(sid, record, files)
+        # The next maintenance pass finishes the move (or redoes it).
+        spindle._archive_settled_spools()
+        assert_settled_in_archive(sid, record, files)
+    assert step > 10  # every link, the commit, and each unlink was a crash point
+    assert_settled_in_archive(sid, record, files)
+
+
+@pytest.mark.parametrize("kind", ["legacy", "episode"])
+def test_a_crash_at_every_step_of_a_restore_loses_nothing(kind, episode):
+    make = legacy if kind == "legacy" else episode
+
+    def restore(sid):
+        with spindle._spool_lock(sid) as acquired:
+            assert acquired
+            assert spindle._restore_archived_spool(sid) is True
+
+    step = 0
+    while True:
+        step += 1
+        sid = f"restore{step}"
+        record = make(sid)
+        files = tree_bytes(store(), sid)
+        archive(sid)
+        if not crash_at(step, lambda: restore(sid)):
+            break
+        assert_whole(sid, record, files)
+        spindle._archive_settled_spools()
+        assert_settled_in_archive(sid, record, files)
+    assert step > 5
+    assert spindle._get_spool_path(sid).exists()
+    assert not archived_dir(sid).exists()
+    assert tree_bytes(store(), sid) == files
+
+
+def test_a_crash_while_pruning_an_archived_record_leaves_it_whole_or_gone(monkeypatch):
+    monkeypatch.setattr(spindle, "SPOOL_RETENTION_HOURS", 24)
+    cutoff = datetime.now() - timedelta(hours=24)
+    step = 0
+    while True:
+        step += 1
+        sid = f"prune{step}"
+        record = legacy(sid)
+        files = tree_bytes(store(), sid)
+        archive(sid)
+        if not crash_at(step, lambda: spindle._prune_archived_spools(cutoff)):
+            break
+        if archived_dir(sid).exists():
+            assert_whole(sid, record, files)
+        else:
+            assert spindle._lookup_spool(sid) is None
+        spindle._cleanup_old_spools()
+        assert spindle._lookup_spool(sid) is None
+        assert not archived_dir(sid).exists()
+        assert list((store() / ".archive-work").iterdir()) == []
+    assert spindle._lookup_spool(sid) is None
+
+
+def test_a_record_rewritten_after_a_stopped_move_wins_over_its_archived_copy():
+    record = legacy("both")
+    files = tree_bytes(store(), "both")
+    # Stop the move right after its commit, before the live record goes.
+    calls = []
+    real_unlink = os.unlink
+
+    def stop_before_record_unlink(path, *args, **kwargs):
+        if Path(path) == spindle._get_spool_path("both"):
+            calls.append(path)
+            raise SimulatedCrash("before unlinking the live record")
+        return real_unlink(path, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "unlink", stop_before_record_unlink)
+        with pytest.raises(SimulatedCrash):
+            spindle._archive_settled_spool("both")
+    assert calls and archived_dir("both").exists()
+    # A writer that holds the record lock rewrites the live record.
+    with spindle._spool_lock("both"):
+        spindle._write_spool("both", {**record, "note": "written after the stopped move"})
+    assert spindle._lookup_spool("both")["note"] == "written after the stopped move"
+    with spindle._spool_lock("both"):
+        assert spindle._restore_archived_spool("both") is True
+    assert not archived_dir("both").exists()
+    assert spindle._read_spool("both")["note"] == "written after the stopped move"
+    assert {name: data for name, data in tree_bytes(store(), "both").items() if name != "both.json"} == {
+        name: data for name, data in files.items() if name != "both.json"
+    }
+
+
+# --- lookups by ID answer an archived spool like a kept one --------------------
+
+
+def lookups(tmp_path, captured):
+    export_path = tmp_path / "exported.json"
+
+    def export(sid):
+        message = asyncio.run(tool("spool_export")(sid, output_path=str(export_path)))
+        return message, export_path.read_text()
+
+    def retry(sid):
+        captured.clear()
+        message = asyncio.run(tool("spool_retry")(sid))
+        return message, list(captured)
+
+    return {
+        "unspool_sync": lambda sid: spindle._unspool_sync(sid),
+        "codex_unspool": lambda sid: spindle._codex_unspool_sync(sid),
+        "gemini_unspool": lambda sid: spindle._gemini_unspool_sync(sid),
+        "kimi_unspool": lambda sid: spindle._kimi_unspool_sync(sid),
+        "mcp_unspool": lambda sid: asyncio.run(tool("unspool")(sid)),
+        "mcp_unspool_page": lambda sid: asyncio.run(tool("unspool")(sid, offset=3, limit=7)),
+        "peek_sync": lambda sid: spindle._spool_peek_sync(sid),
+        "mcp_peek": lambda sid: asyncio.run(tool("spool_peek")(sid, lines=1)),
+        "wait_gather_sync": lambda sid: spindle._spin_wait_sync(sid, mode="gather"),
+        "wait_yield_sync": lambda sid: spindle._spin_wait_sync(sid, mode="yield"),
+        "mcp_wait_gather": lambda sid: asyncio.run(tool("spin_wait")(sid, mode="gather")),
+        "mcp_wait_yield": lambda sid: asyncio.run(tool("spin_wait")(sid, mode="yield")),
+        "drop_sync": lambda sid: spindle._spin_drop_sync(sid),
+        "mcp_drop": lambda sid: asyncio.run(tool("spin_drop")(sid)),
+        "mcp_info": lambda sid: asyncio.run(tool("spool_info")(sid)),
+        "mcp_grep_one": lambda sid: asyncio.run(tool("spool_grep")("line", spool_id=sid)),
+        "mcp_export": export,
+        "mcp_retry": retry,
+        "mcp_shard_status": lambda sid: asyncio.run(tool("shard_status")(sid)),
+        "mcp_shard_merge": lambda sid: asyncio.run(tool("shard_merge")(sid, caller_cwd="/nonexistent-caller")),
+        "repair": lambda sid: spindle._repair_abandoned_custody(sid, attest_dead=True, source="cli"),
+    }
+
+
+LOOKUP_NAMES = sorted(lookups(Path("/unused"), []))
+
+
+@pytest.mark.parametrize("kind", ["legacy", "episode"])
+@pytest.mark.parametrize("lookup", LOOKUP_NAMES)
+def test_every_lookup_answers_an_archived_spool_like_a_kept_one(lookup, kind, episode, tmp_path, monkeypatch):
+    monkeypatch.setattr(spindle, "_run_store_maintenance", lambda **kwargs: None)
+    captured = []
+    monkeypatch.setattr(spindle, "_spin_sync", lambda *args, **kwargs: captured.append((args, kwargs)) or "retried1")
+    if kind == "legacy":
+        legacy("subject", shard={"worktree_path": str(tmp_path / "gone"), "branch_name": "shard-subject"})
+    else:
+        episode("subject")
+    run = lookups(tmp_path, captured)[lookup]
+    kept = run("subject")
+    age_spool("subject")  # a kept-path lookup may have created a guard file
+    archive("subject")
+    assert run("subject") == kept
+
+
+def run_cli(monkeypatch, capsys, *argv):
+    monkeypatch.setattr(sys, "argv", ["spindle", *argv])
+    with pytest.raises(SystemExit) as exc:
+        spindle.main()
+    return exc.value.code, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("argv", [["unspool"], ["wait"], ["wait", "--mode", "yield"], ["peek"], ["drop"]])
+def test_cli_lookups_answer_an_archived_spool_like_a_kept_one(argv, monkeypatch, capsys):
+    legacy("subject")
+    kept = run_cli(monkeypatch, capsys, *argv[:1], "subject", *argv[1:])
+    age_spool("subject")
+    archive("subject")
+    assert run_cli(monkeypatch, capsys, *argv[:1], "subject", *argv[1:]) == kept
+
+
+def test_respin_by_spool_id_finds_an_archived_spool_without_scanning_the_archive(monkeypatch):
+    legacy("original", harness="gemini")
+    archive("original")
+    monkeypatch.setattr(spindle, "_find_archived_spool_by_session", lambda session_id: pytest.fail("scanned"))
+    seen = []
+    monkeypatch.setattr(spindle, "_gemini_respin_sync", lambda sid, prompt, original: seen.append(original) or "ok")
+    assert spindle._respin_sync("original", "next") == "ok"
+    assert seen == [spindle._lookup_spool("original")]
+
+
+def test_respin_by_session_id_searches_the_archive_only_without_a_live_match(monkeypatch):
+    legacy("original", harness="gemini", session_id="shared-session")
+    archive("original")
+    seen = []
+    monkeypatch.setattr(spindle, "_gemini_respin_sync", lambda sid, prompt, original: seen.append(original) or "ok")
+    assert spindle._respin_sync("shared-session", "next") == "ok"
+    assert seen[-1]["id"] == "original"
+
+    # A live record with the same session (a respin child) is found first and
+    # the archive is never read.
+    legacy("child", harness="gemini", session_id="shared-session", days=0)
+    monkeypatch.setattr(spindle, "_find_archived_spool_by_session", lambda session_id: pytest.fail("scanned"))
+    assert spindle._respin_sync("shared-session", "next") == "ok"
+    assert seen[-1]["id"] == "child"
+
+
+def test_codex_respin_of_an_archived_spool_keeps_its_recorded_tier(monkeypatch):
+    legacy("codexed", harness="codex", session_id="thread-1", permission="readonly", sandbox="read-only")
+    archive("codexed")
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def capture(original):
+        seen.append(original)
+        raise Stop
+
+    monkeypatch.setattr(spindle, "_codex_respin_sandbox", capture)
+    with pytest.raises(Stop):
+        spindle._respin_sync("codexed", "next")
+    assert seen == [spindle._lookup_spool("codexed")]
+
+
+def test_shard_abandon_restores_an_archived_spool_before_writing(tmp_path, monkeypatch):
+    # The worktree is already gone; Git cleanup of it is not what this tests.
+    monkeypatch.setattr(spindle, "_cleanup_shard", lambda *args, **kwargs: True)
+    shard = {"worktree_path": str(tmp_path / "gone"), "branch_name": "shard-x", "shard_id": "x"}
+    legacy("kept-twin", shard=shard)
+    kept = asyncio.run(tool("shard_abandon")("kept-twin", caller_cwd=str(tmp_path)))
+    legacy("subject", shard=shard)
+    files = tree_bytes(store(), "subject")
+    archive("subject")
+    answer = asyncio.run(tool("shard_abandon")("subject", caller_cwd=str(tmp_path)))
+    assert answer == kept.replace("kept-twin", "subject")
+    assert not archived_dir("subject").exists()
+    record = spindle._read_spool("subject")
+    assert record["shard"]["abandoned"] is True
+    restored = tree_bytes(store(), "subject")
+    # Every archived file is back unchanged; abandonment adds its mailbox guard
+    # file, as it does for a kept spool.
+    assert {name: restored[name] for name in files if name != "subject.json"} == {
+        name: data for name, data in files.items() if name != "subject.json"
+    }
+    assert set(restored) - set(files) == {"subject.journal-guard"}
+    assert "kept-twin.journal-guard" in tree_bytes(store(), "kept-twin")
+
+
+def test_a_refused_shard_abandon_leaves_no_guard_file_behind(tmp_path):
+    legacy("subject", shard={"worktree_path": str(tmp_path / "gone"), "branch_name": "shard-x"})
+    files = tree_bytes(store(), "subject")
+    archive("subject")
+    # Refused after it took the mailbox guard, which creates the guard file.
+    assert asyncio.run(tool("shard_abandon")("subject", caller_cwd=None)).startswith("Error: caller_cwd required")
+    assert (store() / "subject.journal-guard").exists()
+    assert spindle._archive_settled_spools() == 0
+    assert not (store() / "subject.journal-guard").exists()
+    assert tree_bytes(archived_dir("subject"), "subject") == files
+
+
+def test_spools_lists_live_records_unless_asked_for_archived_ones(monkeypatch, capsys):
+    monkeypatch.setattr(spindle, "_run_store_maintenance", lambda **kwargs: None)
+    legacy("old")
+    legacy("recent", days=0)
+    archive("old")
+    assert sorted(json.loads(asyncio.run(tool("spools")()))) == ["recent"]
+    assert sorted(json.loads(asyncio.run(tool("spools")(include_archived=True)))) == ["old", "recent"]
+    assert sorted(json.loads(run_cli(monkeypatch, capsys, "spools")[1])) == ["recent"]
+    assert sorted(json.loads(run_cli(monkeypatch, capsys, "spools", "--include-archived")[1])) == ["old", "recent"]
+
+
+def test_history_tools_read_archived_records(tmp_path):
+    legacy("old")
+    legacy("recent", days=0)
+    archive("old")
+    found = json.loads(asyncio.run(tool("spool_search")("result of old")))
+    assert [match["id"] for match in found] == ["old"]
+    grep = json.loads(asyncio.run(tool("spool_grep")("result of (old|recent)")))
+    assert sorted(match["id"] for match in grep) == ["old", "recent"]
+    results = json.loads(asyncio.run(tool("spool_results")(limit=10)))
+    assert sorted(item["id"] for item in results) == ["old", "recent"]
+    assert json.loads(asyncio.run(tool("spool_stats")()))["total"] == 2
+    out = tmp_path / "all.json"
+    asyncio.run(tool("spool_export")("all", output_path=str(out)))
+    assert sorted(item["id"] for item in json.loads(out.read_text())) == ["old", "recent"]
+
+
+def test_a_missing_spool_is_still_reported_as_missing():
+    legacy("present")
+    archive("present")
+    assert spindle._unspool_sync("absent12").startswith("Error: Unknown spool_id 'absent12': no record exists")
+    assert spindle._spool_record_absent("absent12")
+    assert not spindle._spool_record_absent("present")
+
+
+def test_an_unreadable_archived_record_keeps_the_bare_message():
+    legacy("garbled")
+    archive("garbled")
+    (archived_dir("garbled") / "garbled.json").write_text("{not json")
+    assert spindle._unspool_sync("garbled") == "Error: Unknown spool_id 'garbled'"
+
+
+def test_reservation_never_reuses_an_archived_id():
+    legacy("taken")
+    archive("taken")
+    ok, error = spindle._try_reserve_slot_and_create("taken")
+    assert ok is False and "already occupied" in error
+    assert not spindle._get_spool_path("taken").exists()
+
+
+# --- the scans read only the live store --------------------------------------
+
+
+def test_full_store_scans_read_only_the_live_store(episode, monkeypatch):
+    for index in range(4):
+        episode(f"old-episode{index}")
+        legacy(f"old-legacy{index}")
+    legacy("recent", days=0, session_id="recent-session")
+    assert spindle._archive_settled_spools() == 8
+    capacity, duties = [], []
+    real_capacity = spindle._spool_holds_capacity
+    real_duties = convergence.discoverable_duties_outstanding
+    monkeypatch.setattr(
+        spindle, "_spool_holds_capacity", lambda spool: capacity.append(spool["id"]) or real_capacity(spool)
+    )
+    monkeypatch.setattr(
+        convergence,
+        "discoverable_duties_outstanding",
+        lambda sid, record: duties.append(sid) or real_duties(sid, record),
+    )
+    assert spindle._count_running() == 0
+    assert capacity == ["recent"]
+    assert spindle._store_supervision_required() is False
+    assert set(capacity) == {"recent"} and set(duties) == {"recent"}
+    assert spindle._recovery_pass() == []
+    assert [spool["id"] for spool in spindle._list_spools()] == ["recent"]
+    assert spindle._find_spool_by_session("session-old-legacy0") is None
+    assert spindle._find_spool_by_session("recent-session")["id"] == "recent"
+    settled = {}
+    spindle._supervisor_pass(settled)
+    assert all(name == "recent.json" for name in settled)
+
+
+# --- who moves records, and how much per pass ------------------------------------
+
+
+def test_a_maintenance_pass_moves_a_bounded_batch_oldest_first(monkeypatch):
+    monkeypatch.setattr(spindle, "SPOOL_ARCHIVE_BATCH", 3)
+    for index in range(5):
+        legacy(f"spool{index}", days=OLD_DAYS + 5 - index)
+    spindle._cleanup_old_spools()
+    assert sorted(path.name for path in (store() / "archive").iterdir()) == ["spool0", "spool1", "spool2"]
+    spindle._cleanup_old_spools()
+    assert len(list((store() / "archive").iterdir())) == 5
+
+
+def test_a_maintenance_pass_reads_a_bounded_number_of_records(monkeypatch):
+    monkeypatch.setattr(spindle, "SPOOL_ARCHIVE_EVALUATIONS", 4)
+    for index in range(6):
+        legacy(f"pinned{index}", process_group_cleanup_warning="unresolved")
+    evaluated = []
+    real = spindle._archive_settled_spool
+    monkeypatch.setattr(spindle, "_archive_settled_spool", lambda sid: evaluated.append(sid) or real(sid))
+    assert spindle._archive_settled_spools() == 0
+    assert len(evaluated) == 4
+
+
+def test_a_store_that_refuses_hard_links_logs_once_per_pass_and_loses_nothing(monkeypatch, caplog):
+    for index in range(4):
+        legacy(f"spool{index}")
+    before = {f"spool{index}": tree_bytes(store(), f"spool{index}") for index in range(4)}
+
+    def no_links(*args, **kwargs):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", no_links)
+    with caplog.at_level(logging.WARNING, logger=spindle.logger.name):
+        assert spindle._archive_settled_spools() == 0
+    assert caplog.text.count("could not archive") == 1
+    for sid, files in before.items():
+        assert tree_bytes(store(), sid) == files
+    assert list((store() / ".archive-work").iterdir()) == []
+
+
+def test_an_unusable_archive_path_stops_the_pass_with_one_warning(caplog):
+    for index in range(3):
+        legacy(f"spool{index}")
+    (store() / "archive").write_text("not a directory")
+    with caplog.at_level(logging.WARNING, logger=spindle.logger.name):
+        assert spindle._archive_settled_spools() == 0
+    assert caplog.text.count("could not archive") == 1
+    assert all(spindle._get_spool_path(f"spool{index}").exists() for index in range(3))
+
+
+def test_a_fresh_store_pass_takes_no_lock_and_reads_no_record(monkeypatch):
+    legacy("recent", days=0)
+    monkeypatch.setattr(spindle, "_spool_lock", lambda *args, **kwargs: pytest.fail("locked"))
+    monkeypatch.setattr(spindle, "_archive_settled_spool", lambda sid: pytest.fail("read"))
+    assert spindle._archive_settled_spools() == 0
+
+
+def test_the_idle_supervisor_archives_a_bounded_number_and_remembers_refusals(monkeypatch):
+    monkeypatch.setattr(spindle, "SUPERVISOR_ARCHIVE_BATCH", 2)
+    for index in range(3):
+        legacy(f"done{index}")
+    legacy("pinned", process_group_cleanup_warning="unresolved")
+    settled = {}
+    assert spindle._supervisor_pass(settled) is False
+    assert len(settled) == 4
+    calls = []
+    real = spindle._archive_settled_spool
+    monkeypatch.setattr(spindle, "_archive_settled_spool", lambda sid: calls.append(sid) or real(sid))
+    refused = {}
+    assert spindle._supervisor_archive_settled(settled, refused) == 2
+    assert spindle._supervisor_archive_settled(settled, refused) == 1
+    assert spindle._supervisor_archive_settled(settled, refused) == 0
+    assert calls.count("pinned") == 1
+    assert sorted(refused) == ["pinned.json"]
+    assert sorted(path.name for path in (store() / "archive").iterdir()) == ["done0", "done1", "done2"]
+
+
+def test_the_supervisor_loop_archives_while_idle(monkeypatch):
+    legacy("done")
+    monkeypatch.setattr(spindle, "SUPERVISOR_IDLE_GRACE", 5)
+    monkeypatch.setattr(spindle.time, "sleep", lambda _seconds: None)
+    ticks = iter(range(100))
+    monkeypatch.setattr(spindle.time, "monotonic", lambda: next(ticks))
+    lock_fd = os.open(spindle.SPINDLE_DIR / ".supervisor.lock", os.O_CREAT | os.O_RDWR)
+    spindle._run_store_supervisor(str(spindle.SPINDLE_DIR), lock_fd)
+    assert spindle._spool_is_archived("done")
+
+
+def test_an_archiving_failure_never_stops_the_supervisor(monkeypatch, caplog):
+    legacy("done")
+    settled = {}
+    spindle._supervisor_pass(settled)
+
+    def explode(sid):
+        raise OSError("disk trouble")
+
+    monkeypatch.setattr(spindle, "_archive_settled_spool", explode)
+    refused = {}
+    assert spindle._supervisor_archive_settled(settled, refused) == 0
+    assert "disk trouble" in caplog.text
+
+
+def test_import_time_maintenance_archives_old_records_in_a_fresh_process(tmp_path):
+    home = tmp_path / "home"
+    spools = home / "spools"
+    spools.mkdir(parents=True)
+    old = time.time() - OLD_DAYS * 86400
+    for sid, status in (("done", "complete"), ("failed", "error"), ("starting", "pending")):
+        path = spools / f"{sid}.json"
+        path.write_text(json.dumps({"id": sid, "status": status, "created_at": "2026-01-01T00:00:00"}))
+        (spools / f"{sid}.stdout").write_text(f"output of {sid}")
+        for each in (path, spools / f"{sid}.stdout"):
+            os.utime(each, (old, old))
+    # Backdating sets ctime to now; let the supervisor's settle margin pass.
+    time.sleep(spindle.SUPERVISOR_SETTLE_MARGIN_NS / 1e9 + 0.2 if spindle.SUPERVISOR_SETTLE_MARGIN_NS else 2.2)
+    program = (
+        "import spindle, json; "
+        "print(json.dumps({sid: (spindle._lookup_spool(sid) or {}).get('status') for sid in ('done', 'failed')}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+        cwd=str(Path(spindle.__file__).parent.parent),
+        env={**os.environ, "SPINDLE_HOME": str(home)},
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout.strip().splitlines()[-1]) == {"done": "complete", "failed": "error"}
+    assert sorted(path.name for path in (spools / "archive").iterdir()) == ["done", "failed"]
+    assert (spools / "archive" / "done" / "done.stdout").read_text() == "output of done"
+    assert (spools / "starting.json").exists()
+
+
+# --- retention --------------------------------------------------------------
+
+
+def test_a_retention_limit_applies_to_archived_records(episode, monkeypatch):
+    legacy("ancient", created_at=(datetime.now() - timedelta(days=60)).isoformat())
+    legacy("younger", created_at=(datetime.now() - timedelta(days=9)).isoformat())
+    episode("ancient-episode")
+    record = spindle._read_spool("ancient-episode")
+    record["created_at"] = (datetime.now() - timedelta(days=60)).isoformat()
+    spindle._write_spool("ancient-episode", record)
+    age_spool("ancient-episode")
+    for sid in ("ancient", "younger", "ancient-episode"):
+        archive(sid)
+    monkeypatch.setattr(spindle, "SPOOL_RETENTION_HOURS", 24 * 30)
+    spindle._cleanup_old_spools()
+    assert spindle._lookup_spool("ancient") is None
+    assert spindle._lookup_spool("ancient-episode") is None
+    assert not spindle._get_transcript_path("ancient-episode").exists()
+    assert spindle._lookup_spool("younger")["id"] == "younger"
+
+
+def test_without_a_limit_archived_records_are_kept(monkeypatch):
+    monkeypatch.setattr(spindle, "SPOOL_RETENTION_HOURS", None)
+    legacy("ancient", created_at="2020-01-01T00:00:00")
+    archive("ancient")
+    spindle._cleanup_old_spools()
+    assert spindle._lookup_spool("ancient")["id"] == "ancient"
+
+
+# --- the record lock file -----------------------------------------------------
+
+
+def test_a_lock_file_removed_between_open_and_flock_is_not_trusted(monkeypatch):
+    # The orphaned-lock sweep removes record-less lock files. A locker that
+    # opened the old file must not believe it holds the lock afterwards.
+    path = spindle._get_lock_path("contended")
+    path.write_text("")
+    real_flock = spindle.fcntl.flock
+    removed = []
+
+    def flock(fd, operation):
+        if not removed and operation & spindle.fcntl.LOCK_EX:
+            removed.append(fd)
+            os.unlink(path)
+        return real_flock(fd, operation)
+
+    monkeypatch.setattr(spindle.fcntl, "flock", flock)
+    with spindle._spool_lock("contended") as acquired:
+        assert acquired and removed
+        monkeypatch.setattr(spindle.fcntl, "flock", real_flock)
+        with spindle._spool_lock("contended", blocking=False) as second:
+            assert second is False
+
+
+def test_the_orphaned_lock_sweep_never_removes_a_held_lock():
+    path = spindle._get_lock_path("orphan")
+    path.write_text("")
+    age(path, 2)
+    with spindle._spool_lock("orphan") as acquired:
+        assert acquired
+        spindle._cleanup_old_spools()
+        assert path.exists()
+    spindle._cleanup_old_spools()
+    assert not path.exists()
+
+
+def test_doctor_counts_archived_records():
+    legacy("old")
+    legacy("recent", days=0)
+    archive("old")
+    report = spindle._doctor_storage_check()
+    assert report["status"] == "ok"
+    assert report["data"]["spools"] == 1
+    assert report["data"]["archived_spools"] == 1
+    assert "1 archived" in report["detail"]
+
+
+# --- migration of a mixed legacy store ------------------------------------------
+
+
+def test_migration_of_a_mixed_legacy_store_is_bounded_and_loses_nothing(episode, tmp_path, monkeypatch):
+    monkeypatch.setattr(spindle, "SPOOL_RETENTION_HOURS", None)
+    eligible, ineligible = set(), set()
+    for index in range(40):
+        episode(f"ep{index:03d}")
+        eligible.add(f"ep{index:03d}")
+    for index in range(360):
+        sid = f"lg{index:03d}"
+        legacy(sid, status=("complete", "error", "timeout", "abandoned")[index % 4])
+        eligible.add(sid)
+    for index in range(30):
+        legacy(f"young{index:02d}", days=0)
+        ineligible.add(f"young{index:02d}")
+    for index in range(10):
+        episode(f"so{index:02d}")
+        record = spindle._read_spool(f"so{index:02d}")
+        record.pop("terminal_origin")
+        spindle._write_spool(f"so{index:02d}", record)
+        age_spool(f"so{index:02d}")
+        ineligible.add(f"so{index:02d}")
+    for index in range(20):
+        sid = f"noid{index:02d}"
+        legacy(sid)
+        record = spindle._read_spool(sid)
+        del record["id"]
+        spindle._get_spool_path(sid).write_text(json.dumps(record))
+        age_spool(sid)
+        ineligible.add(sid)
+    for index in range(20):
+        legacy(f"live{index:02d}", status=("pending", "running")[index % 2])
+        ineligible.add(f"live{index:02d}")
+    worktree = tmp_path / "worktrees" / "kept"
+    worktree.mkdir(parents=True)
+    for index in range(10):
+        legacy(f"shard{index:02d}", shard={"worktree_path": str(worktree)})
+        ineligible.add(f"shard{index:02d}")
+    for index in range(10):
+        legacy(f"owing{index:02d}", owner_convergence=PENDING_OBLIGATION)
+        ineligible.add(f"owing{index:02d}")
+    for name, text in (("export", json.dumps([{"id": "x"}])), ("garbled", "{not json")):
+        (store() / f"{name}.json").write_text(text)
+        age(store() / f"{name}.json")
+    assert (len(eligible), len(ineligible)) == (400, 100)
+
+    before = {sid: (spindle._read_spool(sid), tree_bytes(store(), sid)) for sid in eligible | ineligible}
+    passes, durations = 0, []
+    while True:
+        moved_before = len(list((store() / "archive").iterdir())) if (store() / "archive").exists() else 0
+        started = time.perf_counter()
+        spindle._cleanup_old_spools()
+        durations.append(time.perf_counter() - started)
+        moved = len(list((store() / "archive").iterdir())) - moved_before
+        assert moved <= spindle.SPOOL_ARCHIVE_BATCH
+        passes += 1
+        if moved == 0:
+            break
+        assert passes < 100
+    assert {path.name for path in (store() / "archive").iterdir()} == eligible
+    assert {spool.get("id") for spool in spindle._list_spools() if isinstance(spool, dict)} - {None} == (
+        ineligible - {f"noid{index:02d}" for index in range(20)}
+    )
+    for sid, (record, files) in before.items():
+        assert spindle._lookup_spool(sid) == record
+        assert authoritative_files(sid) == files
+    assert (store() / "export.json").exists() and (store() / "garbled.json").exists()
+    print(f"\nmigration: {passes} passes, slowest {max(durations) * 1000:.0f} ms")

@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import string
 import subprocess
 import sys
@@ -110,6 +111,7 @@ else:
 
 from ._version import __version__  # noqa: E402
 from .namespace_owner import (  # noqa: E402
+    OWNER_ARTIFACT_SUFFIXES,
     LegacyAuthority,
     LivenessEvidence,
     LockEvidence,
@@ -409,12 +411,14 @@ def _missing_record_note() -> str:
 
 
 def _spool_record_absent(spool_id: str) -> bool:
-    """True when no record file exists for this ID (an unreadable one does)."""
+    """True when no record file exists for this ID, live or archived (an unreadable one does)."""
     try:
-        return not _get_spool_path(spool_id).exists()
+        if _get_spool_path(spool_id).exists():
+            return False
     except (OSError, ValueError):
         # Too long or otherwise unusable as a file name: no record can exist.
         return True
+    return not _spool_is_archived(spool_id)
 
 
 def _unknown_spool_text(spool_id: str) -> str:
@@ -1529,6 +1533,64 @@ def _get_transcript_path(spool_id: str) -> Path:
     return SPINDLE_DIR / "transcripts" / f"{spool_id}.txt"
 
 
+# Settled records live in SPINDLE_DIR/archive/<id>/ (see _archive_settled_spool).
+# The directory names cannot collide with a record: records are <id>.json files.
+SPOOL_ARCHIVE_DIRNAME = "archive"
+_SPOOL_ARCHIVE_WORK_DIRNAME = ".archive-work"
+
+
+def _spool_archive_root() -> Path:
+    return SPINDLE_DIR / SPOOL_ARCHIVE_DIRNAME
+
+
+def _spool_archive_work_root() -> Path:
+    """Staging and retired copies; every file there is a hard link of a published one."""
+    return SPINDLE_DIR / _SPOOL_ARCHIVE_WORK_DIRNAME
+
+
+def _archived_spool_dir(spool_id: str) -> Optional[Path]:
+    """The archive directory for this ID, or None when the ID cannot name one."""
+    if not isinstance(spool_id, str) or not spool_id or spool_id.startswith(".") or "/" in spool_id or "\0" in spool_id:
+        return None
+    return _spool_archive_root() / spool_id
+
+
+def _spool_is_archived(spool_id: str) -> bool:
+    """Whether the archive holds a record for this ID (readable or not)."""
+    directory = _archived_spool_dir(spool_id)
+    if directory is None:
+        return False
+    try:
+        return (directory / f"{spool_id}.json").exists()
+    except (OSError, ValueError):
+        return False
+
+
+def _read_archived_spool(spool_id: str) -> Optional[dict]:
+    directory = _archived_spool_dir(spool_id)
+    if directory is None:
+        return None
+    try:
+        with open(directory / f"{spool_id}.json", encoding="utf-8") as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _spool_artifact_path(spool_id: str, suffix: str) -> Path:
+    """Where to read one of a spool's files: beside its live record, else in its archive directory."""
+    live = SPINDLE_DIR / f"{spool_id}{suffix}"
+    try:
+        if _get_spool_path(spool_id).exists():
+            return live
+    except (OSError, ValueError):
+        return live
+    if _spool_is_archived(spool_id):
+        return _archived_spool_dir(spool_id) / f"{spool_id}{suffix}"
+    return live
+
+
 def _write_spool(spool_id: str, data: dict) -> None:
     """Atomically write spool data to disk."""
     SPINDLE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1599,9 +1661,46 @@ def _read_spool(spool_id: str) -> Optional[dict]:
         return None
 
 
+def _lookup_spool(spool_id: str) -> Optional[dict]:
+    """Read a spool by ID for a caller: the live record, else the archived one.
+
+    Only lookups on behalf of callers use this. Reconciliation, finalization
+    and capacity code read the live store through _read_spool, so an archived
+    record is invisible to them, exactly as it is to the full-store scans.
+
+    A live record wins, and a present but unreadable live record is not masked
+    by an archived copy. A move or restore keeps at least one copy published at
+    every instant, so a miss in both places is read once more before it is
+    believed: the record may have moved between the two reads.
+    """
+    for _attempt in range(2):
+        spool = _read_spool(spool_id)
+        if spool is not None or _get_spool_path(spool_id).exists():
+            return spool
+        archived = _read_archived_spool(spool_id)
+        if archived is not None or _spool_is_archived(spool_id):
+            return archived
+    return None
+
+
 def _get_lock_path(spool_id: str) -> Path:
     """Get path to lock file for a spool."""
     return SPINDLE_DIR / f"{spool_id}.lock"
+
+
+# A lock file is only removed by a holder of its lock, so a retry finds a stable
+# file at once; the bound only stops a pathological replace loop.
+_SPOOL_LOCK_ATTEMPTS = 8
+
+
+def _lock_fd_is_current(lock_fd: int, lock_path: Path) -> bool:
+    """Whether a locked descriptor is still the file its path names."""
+    try:
+        current = os.stat(lock_path)
+    except FileNotFoundError:
+        return False
+    held = os.fstat(lock_fd)
+    return (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)
 
 
 @contextmanager
@@ -1617,7 +1716,8 @@ def _spool_lock(spool_id: str, blocking: bool = True) -> Generator[bool, None, N
         blocking: If True, wait for lock. If False, fail immediately if locked.
 
     Yields:
-        True if lock acquired, False if non-blocking and lock unavailable.
+        True if lock acquired, False if non-blocking and lock unavailable, or
+        if the lock file kept being replaced while this tried to take it.
     """
     # Resolve the lock path once and create its parent, so the lock file and the
     # directory we create can't diverge if SPINDLE_DIR changes underneath us.
@@ -1628,17 +1728,32 @@ def _spool_lock(spool_id: str, blocking: bool = True) -> Generator[bool, None, N
     acquired = False
     active_error = False
     try:
-        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
-        try:
-            if blocking:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                acquired = True
-            else:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-        except BlockingIOError:
-            # Non-blocking mode and lock not available
+        for _attempt in range(_SPOOL_LOCK_ATTEMPTS):
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+            try:
+                if blocking:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    acquired = True
+                else:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+            except BlockingIOError:
+                # Non-blocking mode and lock not available
+                acquired = False
+                break
+            if _lock_fd_is_current(lock_fd, lock_path):
+                break
+            # The file was removed after this opened it: the orphaned-lock
+            # sweep removes a record-less lock file while holding it, and an
+            # archived spool's record is not in the live store. A lock on the
+            # removed file excludes nobody who opens the path now, so take the
+            # lock again on the file the path names.
             acquired = False
+            stale_fd, lock_fd = lock_fd, None
+            try:
+                fcntl.flock(stale_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(stale_fd)
         yield acquired
     except BaseException:
         active_error = True
@@ -1702,8 +1817,15 @@ def _worktree_lock(worktree_path: Optional[str], blocking: bool = True) -> Gener
             os.close(lock_fd)
 
 
-def _list_spools() -> list[dict]:
-    """List all spool files."""
+def _list_spools(include_archived: bool = False) -> list[dict]:
+    """List the spool records in the live store, and with include_archived the archive too.
+
+    Every scan that decides capacity, recovery or supervision reads the live
+    store only; settled records are archived precisely so those scans stay
+    cheap. History tools (search, grep, results, stats, export) pass
+    include_archived. A record present in both places during a move is listed
+    once, from the live store.
+    """
     if not SPINDLE_DIR.exists():
         return []
 
@@ -1716,7 +1838,24 @@ def _list_spools() -> list[dict]:
                 spools.append(json.load(f))
         except Exception:
             pass
+    if include_archived:
+        live_ids = {spool.get("id") for spool in spools if isinstance(spool, dict)}
+        spools.extend(spool for spool in _iter_archived_spools() if spool.get("id") not in live_ids)
     return spools
+
+
+def _iter_archived_spools():
+    """Yield each readable archived record. Reads the whole archive."""
+    try:
+        entries = list(os.scandir(_spool_archive_root()))
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+            continue
+        record = _read_archived_spool(entry.name)
+        if record is not None:
+            yield record
 
 
 @contextmanager
@@ -2127,8 +2266,16 @@ def _run_store_maintenance(*, cleanup: bool = False) -> None:
 
 
 def _find_spool_by_session(session_id: str) -> Optional[dict]:
-    """Find a spool by its session_id."""
+    """Find a live spool by its session_id (the archive is not read)."""
     for spool in _list_spools():
+        if spool.get("session_id") == session_id:
+            return spool
+    return None
+
+
+def _find_archived_spool_by_session(session_id: str) -> Optional[dict]:
+    """Find an archived spool by its session_id. Reads the whole archive."""
+    for spool in _iter_archived_spools():
         if spool.get("session_id") == session_id:
             return spool
     return None
@@ -2142,6 +2289,10 @@ def _resolve_spool_for_respin(handle: str) -> Optional[dict]:
     entrypoint takes). Tries session_id first to preserve existing
     session_id callers, then falls back to matching the spool's own id.
 
+    The live store is searched both ways first. An archived spool is then
+    found by its spool_id with one read, and only a handle that matches
+    nothing else pays for a search of the archive by session_id.
+
     Returns the spool dict, or None if nothing matches.
     """
     spool = _find_spool_by_session(handle)
@@ -2150,7 +2301,10 @@ def _resolve_spool_for_respin(handle: str) -> Optional[dict]:
     for spool in _list_spools():
         if spool.get("id") == handle:
             return spool
-    return None
+    spool = _read_archived_spool(handle)
+    if spool is not None:
+        return spool
+    return _find_archived_spool_by_session(handle)
 
 
 # ---------------------------------------------------------------------------
@@ -2887,7 +3041,12 @@ def _try_reserve_slot_and_create(
             with _spool_lock(spool_id) as acquired:
                 if not acquired:
                     return False, f"Error: Could not lock spool record for {spool_id}"
-                if os.path.lexists(_get_spool_path(spool_id)):
+                # An archived spool still owns its ID: lookups would otherwise
+                # answer for two different spools.
+                archived_dir = _archived_spool_dir(spool_id)
+                if os.path.lexists(_get_spool_path(spool_id)) or (
+                    archived_dir is not None and os.path.lexists(archived_dir)
+                ):
                     return False, f"Error: Spool ID '{spool_id}' is already occupied"
 
                 unhealthy = _store_health_failures()
@@ -4169,21 +4328,662 @@ def _cleanup_old_spools() -> None:
         except Exception:
             pass
 
+    if cutoff is not None:
+        _prune_archived_spools(cutoff)
+    try:
+        _archive_settled_spools()
+    except Exception:
+        # Archiving is housekeeping; it must never stop the CLI or the service from starting.
+        logger.exception("spindle: archiving settled spools failed")
+
     # Sweep orphaned lock files. _spool_lock never unlinks its file, and spools
     # removed via other paths (shard cleanup, etc.) leave their lock behind; the
     # json loop above only covers spools it removes itself, so without this the
     # locks accumulate without bound. Skip the shared .concurrency.lock and any
     # lock still fresh, to avoid racing a spool whose json isn't written yet.
+    # An archived spool's lock is swept too, so the live store does not keep a
+    # file per archived spool. A lock file is removed only while this holds it,
+    # and _spool_lock re-takes a lock whose file vanished, so nobody can be left
+    # holding a removed file while another locker creates its replacement.
     for lock_path in SPINDLE_DIR.glob("*.lock"):
         if lock_path.name.startswith("."):
             continue  # e.g. .concurrency.lock - a shared lock, not a per-spool one
         if (SPINDLE_DIR / f"{lock_path.stem}.json").exists():
             continue  # still has a spool record
         try:
-            if datetime.fromtimestamp(lock_path.stat().st_mtime) < orphan_lock_cutoff:
-                lock_path.unlink()
+            if datetime.fromtimestamp(lock_path.stat().st_mtime) >= orphan_lock_cutoff:
+                continue
+            with _spool_lock(lock_path.stem, blocking=False) as acquired:
+                if acquired and not (SPINDLE_DIR / f"{lock_path.stem}.json").exists():
+                    lock_path.unlink()
         except (OSError, ValueError):
             pass
+
+
+# ---------------------------------------------------------------------------
+# Archiving settled records
+#
+# Records are kept indefinitely by default, and four paths read every record
+# in the live store: _count_running (every spin reservation, under the global
+# concurrency lock), _recovery_pass (every CLI command at import, and
+# spools()), _store_supervision_required (supervisor retirement, under the
+# control lock) and _find_spool_by_session. A settled record therefore moves,
+# with its captures and owner artifacts, into SPINDLE_DIR/archive/<id>/, which
+# none of them read, so their cost follows recent work instead of history.
+#
+# Settled means, for the record read from its file while this process holds
+# the spool's mailbox guard (when it has one) and its record lock - the guards
+# every writer of a finished record takes, in that order:
+# - it is a JSON object whose "id" is its file name, with a terminal status;
+# - the supervisor's own settled-record test passes (the checks before
+#   _may_remember_settled and that function itself): it owes no discoverable
+#   duties, those duties depend on nothing but the record (it is not a
+#   status-only terminal, whose mailbox can gain a request without a record
+#   write), and it holds no capacity;
+# - its ownership is released for destructive actions
+#   (_spool_blocks_destructive_action) and no process-group cleanup warning is
+#   outstanding;
+# - it owes no shard work: no preserved or pending shard cleanup, no merge or
+#   abandonment in progress or failed, and its worktree is merged, abandoned or
+#   no longer on disk;
+# - neither the record nor any file that moves with it was modified within
+#   SPOOL_ARCHIVE_AFTER_SECONDS, and every such file is a regular file or a
+#   directory of them;
+# - this process holds no process handle for it.
+#
+# Nothing archived can still need reconciliation. Reconciliation,
+# finalization, convergence and capacity counting reach records only through
+# the live store (_list_spools, the supervisor's scan, and _read_spool by ID),
+# and a record needs any of them only while it is pending or running, owes a
+# duty, holds capacity or blocks a destructive action. Each of those is
+# excluded above for the exact record that moves: the move links the inode
+# that was read and checked, under guards that every writer of a finished
+# record holds (_write_spool's callers hold the record lock; owner and
+# watchdog writes only touch records that hold capacity). Once archived,
+# nothing writes the record: writers find records through _read_spool, which
+# reads only the live store, and the public operations that may write a
+# finished record (shard merge and abandonment, repair) first restore it into
+# the live store under its record lock (_restore_archived_spool).
+#
+# Lookups on behalf of callers (_lookup_spool) read the live store first and
+# then the archive, so an archived spool answers exactly as a kept one.
+#
+# A move needs no journal to survive a crash. Every file is hard-linked into
+# a staging directory, the record last; the staging directory is renamed into
+# place only after it is durable (the commit); then the live record is
+# unlinked, then the live copies of the other files. Before the commit the
+# live store is untouched; after it the archive copy is complete. So at every
+# instant one complete copy is published, and a record in both places is
+# resolved in favour of the live store, whose copy is the only one that can
+# have been written since. A restore is the same in reverse: archived files
+# are linked in only where the live store has nothing, the record last, and
+# the archived copy is retired after those links are durable. Transcripts stay
+# in transcripts/, which no scan reads, and <id>.lock stays because every
+# locker opens it by that path.
+SPOOL_ARCHIVE_AFTER_SECONDS = 7 * 24 * 60 * 60
+# Store maintenance (every CLI command and service start, under the control
+# lock) moves at most this many records per pass and reads at most
+# SPOOL_ARCHIVE_EVALUATIONS old ones, so the one-time migration of an existing
+# store is spread over many commands.
+SPOOL_ARCHIVE_BATCH = 25
+SPOOL_ARCHIVE_EVALUATIONS = 100
+# An idle supervisor pass moves at most this many.
+SUPERVISOR_ARCHIVE_BATCH = 5
+
+# The files that belong to one spool and move with its record.
+_ARCHIVED_SPOOL_SUFFIXES = (".stdout", ".stderr", ".exit", ".prompt", ".process", *OWNER_ARTIFACT_SUFFIXES)
+
+
+class _ArchiveRefused(Exception):
+    """A spool cannot be archived now; the message says why."""
+
+
+# Starts the reason _archive_settled_spool gives when the filesystem failed
+# rather than the record being unsettled. A pass stops at the first one, so a
+# store that cannot hold hard links logs once per pass, not once per record.
+_ARCHIVE_FAILED = "archive failed"
+
+
+def _archive_grace_cutoff_ns() -> int:
+    return time.time_ns() - int(SPOOL_ARCHIVE_AFTER_SECONDS * 1_000_000_000)
+
+
+def _archive_shard_refusal(record: dict) -> Optional[str]:
+    """Why a record's shard keeps it live, or None."""
+    if record.get("shard_cleanup_preserved") or record.get("shard_cleanup_pending"):
+        return "shard cleanup is preserved or pending"
+    shard = record.get("shard")
+    if not shard:
+        return None
+    if not isinstance(shard, dict):
+        return "shard record malformed"
+    for marker in ("merge_in_progress", "merge_failed", "abandon_in_progress", "startup_failure_preserved"):
+        if shard.get(marker):
+            return f"shard {marker.replace('_', ' ')}"
+    if shard.get("merged") or shard.get("abandoned"):
+        return None
+    worktree = shard.get("worktree_path")
+    if worktree is None:
+        return None
+    if not isinstance(worktree, str):
+        return "shard record malformed"
+    # A shard removed outside Spindle (skein shard merge) no longer holds work.
+    if os.path.lexists(worktree):
+        return "shard worktree still exists"
+    return None
+
+
+def _archive_refusal(spool_id: str, record, stamp: tuple, cutoff_ns: int) -> Optional[str]:
+    """Why a record read at *stamp* is not settled enough to archive, or None."""
+    from .owner_episode_convergence import (
+        TERMINAL_STATUSES,
+        discoverable_duties_outstanding,
+        duties_depend_only_on_record,
+    )
+
+    if not isinstance(record, dict):
+        return "not a spool record"
+    if record.get("id") != spool_id:
+        return "record id does not match its file name"
+    status = record.get("status")
+    if not isinstance(status, str) or status not in TERMINAL_STATUSES:
+        return "not finished"
+    if spool_id in _PROC_HANDLES:
+        return "this process still holds its process handle"
+    if stamp[3] > cutoff_ns:
+        return "record changed within the archive grace period"
+    if record.get("process_group_cleanup_warning"):
+        return "process group cleanup is unresolved"
+    shard_refusal = _archive_shard_refusal(record)
+    if shard_refusal:
+        return shard_refusal
+    if discoverable_duties_outstanding(spool_id, record):
+        return "owes owner duties"
+    # The supervisor's settled-record test, unchanged; the finer reasons are
+    # worked out only to explain a refusal.
+    if not _may_remember_settled(record, stamp):
+        if not duties_depend_only_on_record(record):
+            return "status-only terminal (its mailbox can gain duties without a record write)"
+        if not _stamp_old_enough(stamp):
+            return "record changed within the settle margin"
+        return "holds capacity"
+    if _spool_blocks_destructive_action(record):
+        return "ownership is not released"
+    return None
+
+
+def _archive_file_refusal(path: Path, cutoff_ns: int) -> Optional[str]:
+    """Why one of a spool's files (or file trees) keeps it live, or None; a missing file is fine.
+
+    Age is judged by files. Every file a writer adds to a directory carries a
+    fresh mtime of its own, while a directory's mtime also moves when a move
+    or restore recreates it, which says nothing about the spool.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        for entry in os.scandir(path):
+            refusal = _archive_file_refusal(Path(entry.path), cutoff_ns)
+            if refusal:
+                return refusal
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return f"{path.name} is not a regular file or directory"
+    if info.st_mtime_ns > cutoff_ns:
+        return f"{path.name} changed within the archive grace period"
+    return None
+
+
+@contextmanager
+def _mailbox_guard_if_present(spool_id: str) -> Generator[bool, None, None]:
+    """Hold a spool's mailbox guard without blocking; yields False when it is busy.
+
+    Unlike namespace_owner.mailbox_guard this never creates the guard file: a
+    spool without one has no mailbox writer to exclude.
+    """
+    try:
+        guard_fd = os.open(SPINDLE_DIR / f"{spool_id}.journal-guard", os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        yield True
+        return
+    except OSError:
+        yield False
+        return
+    try:
+        try:
+            fcntl.flock(guard_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        # Closing the descriptor releases the lock.
+        os.close(guard_fd)
+
+
+def _open_without_following(path, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW)
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    try:
+        one, other = os.lstat(first), os.lstat(second)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return (one.st_dev, one.st_ino) == (other.st_dev, other.st_ino)
+
+
+def _discard_tree(path: Path) -> None:
+    """Remove a staging or retired copy; every file in one is a hard link of a kept file."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+# Archive and work directories this process has seen made durable. A process
+# that created one may have died before syncing its parent, so each process
+# syncs the parent once before trusting the directory to hold the only copy.
+_ARCHIVE_DIRECTORIES_SYNCED: set = set()
+
+
+def _ensure_archive_directory(path: Path) -> None:
+    """Create the archive or work directory durably, and refuse anything else at that name."""
+    try:
+        os.mkdir(path)
+    except FileExistsError:
+        pass
+    if not stat.S_ISDIR(os.lstat(path).st_mode):
+        # A filesystem failure, not a refusal: the pass stops and says so once.
+        raise NotADirectoryError(f"{path} is not a directory")
+    if str(path) not in _ARCHIVE_DIRECTORIES_SYNCED:
+        _fsync_directory_after_publication(path.parent, publication=False)
+        _ARCHIVE_DIRECTORIES_SYNCED.add(str(path))
+
+
+def _link_tree(source: Path, target: Path, directories: list) -> None:
+    """Hard-link a file, or recreate a directory and hard-link its files."""
+    info = os.lstat(source)
+    if stat.S_ISDIR(info.st_mode):
+        os.mkdir(target)
+        directories.append(target)
+        for entry in os.scandir(source):
+            _link_tree(Path(entry.path), target / entry.name, directories)
+    elif stat.S_ISREG(info.st_mode):
+        os.link(source, target)
+    else:
+        raise _ArchiveRefused(f"{source.name} is not a regular file or directory")
+
+
+def _commit_archive_copy(spool_id: str, names: list, stamp: tuple) -> None:
+    """Publish a complete archive copy of the live files, the record last."""
+    work_root = _spool_archive_work_root()
+    archive_root = _spool_archive_root()
+    _ensure_archive_directory(work_root)
+    _ensure_archive_directory(archive_root)
+    staging = work_root / f"incoming-{spool_id}"
+    os.mkdir(staging)
+    try:
+        directories = [staging]
+        for name in names:
+            _link_tree(SPINDLE_DIR / name, staging / name, directories)
+        staged_record = staging / f"{spool_id}.json"
+        os.link(_get_spool_path(spool_id), staged_record)
+        linked = os.lstat(staged_record)
+        if (linked.st_dev, linked.st_ino) != stamp[:2]:
+            raise _ArchiveRefused("record changed while it was being archived")
+        for directory in reversed(directories):
+            _fsync_directory_after_publication(directory, publication=False)
+        os.rename(staging, archive_root / spool_id)
+    except Exception:
+        try:
+            _discard_tree(staging)
+        except OSError:
+            logger.warning("spindle: could not discard archive staging %s", staging)
+        raise
+    _fsync_directory_after_publication(archive_root, publication=False)
+
+
+def _drop_live_tree(live: Path, archived: Path) -> None:
+    """Remove live files that are hard links of their archived counterparts; keep anything else."""
+    try:
+        info = os.lstat(live)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        for entry in os.scandir(live):
+            _drop_live_tree(Path(entry.path), archived / entry.name)
+        if os.path.lexists(archived):
+            try:
+                os.rmdir(live)
+            except OSError:
+                pass  # it holds something the archive does not: keep it
+    elif _same_file(live, archived):
+        os.unlink(live)
+
+
+def _drop_live_copies(spool_id: str) -> None:
+    """Remove the live copies of an archived spool, the record first.
+
+    A live file that is not the archived file is kept: it can only have been
+    written after the archive copy, and the live store wins.
+    """
+    archived = _spool_archive_root() / spool_id
+    live_record = _get_spool_path(spool_id)
+    if os.path.lexists(live_record):
+        if not _same_file(live_record, archived / live_record.name):
+            return
+        os.unlink(live_record)
+    for suffix in _ARCHIVED_SPOOL_SUFFIXES:
+        name = f"{spool_id}{suffix}"
+        _drop_live_tree(SPINDLE_DIR / name, archived / name)
+
+
+def _merge_into_live(source: Path, target: Path, touched: set) -> None:
+    """Hard-link an archived file (or tree) into the live store wherever the live store has nothing."""
+    info = os.lstat(source)
+    if stat.S_ISDIR(info.st_mode):
+        try:
+            os.mkdir(target)
+        except FileExistsError:
+            if not stat.S_ISDIR(os.lstat(target).st_mode):
+                return  # the live store has something else here, and it wins
+        touched.add(target)
+        for entry in os.scandir(source):
+            _merge_into_live(Path(entry.path), target / entry.name, touched)
+    elif stat.S_ISREG(info.st_mode):
+        try:
+            os.link(source, target)
+        except FileExistsError:
+            pass  # the live file wins
+
+
+def _retire_archived_copy(spool_id: str) -> None:
+    """Withdraw an archived copy in one step, then delete it."""
+    work_root = _spool_archive_work_root()
+    _ensure_archive_directory(work_root)
+    retired = work_root / f"retired-{spool_id}"
+    _discard_tree(retired)
+    os.rename(_spool_archive_root() / spool_id, retired)
+    _fsync_directory_after_publication(_spool_archive_root(), publication=False)
+    _discard_tree(retired)
+
+
+def _restore_archived_spool(spool_id: str) -> bool:
+    """Bring an archived spool back into the live store; True if one was restored.
+
+    The caller holds the spool's record lock. Live files win: an archived
+    file is linked in only where the live store has nothing, the record last,
+    and the archived copy is retired only once those links are durable.
+    Called before an operation probes the ownership of, or writes, an
+    archived spool, and to settle a spool found in both places.
+    """
+    archived = _archived_spool_dir(spool_id)
+    if archived is None:
+        return False
+    archived_record = archived / f"{spool_id}.json"
+    if not os.path.lexists(archived_record):
+        return False
+    touched = {SPINDLE_DIR}
+    for entry in os.scandir(archived):
+        if entry.name != archived_record.name:
+            _merge_into_live(Path(entry.path), SPINDLE_DIR / entry.name, touched)
+    try:
+        os.link(archived_record, _get_spool_path(spool_id))
+    except FileExistsError:
+        pass  # the live record wins
+    for directory in touched:
+        _fsync_directory_after_publication(directory, publication=False)
+    _retire_archived_copy(spool_id)
+    return True
+
+
+def _live_record_for_mutation(spool_id: str, spool: Optional[dict]) -> Optional[dict]:
+    """The live record an operation may probe or write, restoring an archived one first.
+
+    The caller holds the spool's record lock. Ownership evidence (the lock and
+    identity files) is read from live paths, so an archived spool must be back
+    in the live store before its ownership is judged or its record written.
+    """
+    if os.path.lexists(_get_spool_path(spool_id)) or not _restore_archived_spool(spool_id):
+        return spool
+    return _read_spool(spool_id)
+
+
+def _archive_settled_spool_locked(spool_id: str) -> Optional[str]:
+    live_record = _get_spool_path(spool_id)
+    _discard_tree(_spool_archive_work_root() / f"incoming-{spool_id}")
+    if os.path.lexists(_spool_archive_root() / spool_id):
+        # A copy is in both places: a move or restore stopped part way. The
+        # live store wins; settle that first, then decide afresh.
+        if not os.path.lexists(live_record):
+            return "no live record"
+        _restore_archived_spool(spool_id)
+        if os.path.lexists(_spool_archive_root() / spool_id):
+            return "an archived copy without a record is in the way"
+    cutoff_ns = _archive_grace_cutoff_ns()
+    try:
+        with open(live_record, encoding="utf-8", opener=_open_without_following) as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return "record is not a regular file"
+            stamp = _record_stamp(info)
+            try:
+                record = json.load(f)
+            except ValueError:
+                record = None
+    except FileNotFoundError:
+        return "no live record"
+    except OSError as exc:
+        return f"record unreadable: {exc.strerror or exc}"
+    try:
+        refusal = _archive_refusal(spool_id, record, stamp, cutoff_ns)
+    except Exception as exc:
+        # A record the checks cannot assess is not known to be settled.
+        return f"record could not be assessed: {exc!r}"
+    if refusal:
+        return refusal
+    names = []
+    for suffix in _ARCHIVED_SPOOL_SUFFIXES:
+        path = SPINDLE_DIR / f"{spool_id}{suffix}"
+        refusal = _archive_file_refusal(path, cutoff_ns)
+        if refusal:
+            return refusal
+        if os.path.lexists(path):
+            names.append(path.name)
+    _commit_archive_copy(spool_id, names, stamp)
+    _drop_live_copies(spool_id)
+    return None
+
+
+def _archive_settled_spool(spool_id: str) -> Optional[str]:
+    """Move one settled spool into the archive; return None once moved, else why it was not.
+
+    Takes the spool's mailbox guard (when it has one) and its record lock, in
+    the order every writer takes them, without blocking, and decides from the
+    record as read under both. See the invariant above SPOOL_ARCHIVE_AFTER_SECONDS.
+    """
+    if _archived_spool_dir(spool_id) is None:
+        return "spool ID cannot name an archive directory"
+    try:
+        with _mailbox_guard_if_present(spool_id) as guard_held:
+            if not guard_held:
+                return "mailbox guard busy"
+            with _spool_lock(spool_id, blocking=False) as acquired:
+                if not acquired:
+                    return "record lock busy"
+                return _archive_settled_spool_locked(spool_id)
+    except _ArchiveRefused as refusal:
+        return str(refusal)
+    except OSError as exc:
+        logger.warning("spindle: could not archive spool %s: %s", spool_id, exc)
+        return f"{_ARCHIVE_FAILED}: {exc}"
+
+
+def _finish_interrupted_archive(spool_id: str) -> None:
+    """Drop live files a stopped move or restore left beside an archived spool with no live record.
+
+    Also drops an empty mailbox guard file created for the archived spool by a
+    shard abandonment that stopped before restoring it: with no live record
+    there is no mailbox for it to guard, and this holds it while removing it.
+    """
+    with _mailbox_guard_if_present(spool_id) as guard_held:
+        if not guard_held:
+            return
+        with _spool_lock(spool_id, blocking=False) as acquired:
+            if not acquired or os.path.lexists(_get_spool_path(spool_id)) or not _spool_is_archived(spool_id):
+                return
+            _drop_live_copies(spool_id)
+            guard = SPINDLE_DIR / f"{spool_id}.journal-guard"
+            try:
+                info = os.lstat(guard)
+            except FileNotFoundError:
+                return
+            if stat.S_ISREG(info.st_mode) and info.st_size == 0:
+                os.unlink(guard)
+
+
+def _clear_archive_work() -> None:
+    """Discard staging and retired copies that a stopped move, restore or prune left behind."""
+    try:
+        entries = list(os.scandir(_spool_archive_work_root()))
+    except OSError:
+        return
+    for entry in entries:
+        kind, _, spool_id = entry.name.partition("-")
+        if kind not in {"incoming", "retired"} or not spool_id:
+            continue
+        try:
+            with _spool_lock(spool_id, blocking=False) as acquired:
+                if acquired:
+                    _discard_tree(Path(entry.path))
+        except OSError as exc:
+            logger.warning("spindle: could not discard %s: %s", entry.path, exc)
+
+
+def _archive_settled_spools(limit: Optional[int] = None, evaluations: Optional[int] = None) -> int:
+    """One bounded archiving pass over the live store; return how many spools moved.
+
+    Store maintenance runs this. It stats every live record but reads only
+    those unmodified for the grace period, at most SPOOL_ARCHIVE_EVALUATIONS
+    of them, and moves at most SPOOL_ARCHIVE_BATCH. It also finishes moves
+    and restores that a crash stopped part way.
+    """
+    limit = SPOOL_ARCHIVE_BATCH if limit is None else limit
+    budget = SPOOL_ARCHIVE_EVALUATIONS if evaluations is None else evaluations
+    _clear_archive_work()
+    try:
+        entries = list(os.scandir(SPINDLE_DIR))
+    except OSError:
+        return 0
+    cutoff_ns = _archive_grace_cutoff_ns()
+    records, candidates, leftovers = set(), [], set()
+    for entry in entries:
+        name = entry.name
+        if name.startswith("."):
+            continue
+        if name.endswith(".json"):
+            spool_id = name[: -len(".json")]
+            records.add(spool_id)
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_mtime_ns <= cutoff_ns:
+                candidates.append((info.st_mtime_ns, spool_id))
+            continue
+        for suffix in _ARCHIVED_SPOOL_SUFFIXES:
+            if name.endswith(suffix) and len(name) > len(suffix):
+                leftovers.add(name[: -len(suffix)])
+                break
+    for spool_id in sorted(leftovers - records):
+        if budget <= 0:
+            break
+        if _spool_is_archived(spool_id):
+            budget -= 1
+            try:
+                _finish_interrupted_archive(spool_id)
+            except OSError as exc:
+                logger.warning("spindle: could not finish archiving spool %s: %s", spool_id, exc)
+    candidates.sort()
+    if len(candidates) > budget:
+        # More old records than one pass reads. Start somewhere different each
+        # second, so records that stay live for other reasons cannot starve
+        # the ones behind them.
+        start = int(time.time()) % len(candidates)
+        candidates = candidates[start:] + candidates[:start]
+    moved = 0
+    for _mtime, spool_id in candidates:
+        if moved >= limit or budget <= 0:
+            break
+        budget -= 1
+        refusal = _archive_settled_spool(spool_id)
+        if refusal is None:
+            moved += 1
+        elif refusal.startswith(_ARCHIVE_FAILED):
+            break
+    return moved
+
+
+def _archived_spool_prunable(spool_id: str, record, cutoff: datetime) -> bool:
+    """Whether a retention limit removes this archived record (the live sweep's record-level rules)."""
+    from .owner_episode_convergence import obligations_outstanding
+
+    if not isinstance(record, dict) or record.get("id") != spool_id:
+        return False
+    if record.get("status") in ("pending", "running"):
+        return False
+    if record.get("shard_cleanup_preserved") or record.get("process_group_cleanup_warning"):
+        return False
+    if obligations_outstanding(record):
+        return False
+    try:
+        return datetime.fromisoformat(record.get("created_at", "")) < cutoff
+    except (TypeError, ValueError):
+        # Unparseable, or timezone-aware against the naive cutoff: kept, as
+        # the live sweep keeps it.
+        return False
+
+
+def _prune_archived_spools(cutoff: datetime) -> None:
+    """Apply SPINDLE_SPOOL_RETENTION_HOURS to archived records.
+
+    An archived record passed every preservation check when it moved and
+    nothing writes it since, so the record-level rules and its age decide.
+    As in the live sweep, an episode record's transcript goes with it and a
+    legacy record's stays.
+    """
+    try:
+        entries = list(os.scandir(_spool_archive_root()))
+    except OSError:
+        return
+    for entry in entries:
+        spool_id = entry.name
+        if spool_id.startswith(".") or not entry.is_dir(follow_symlinks=False):
+            continue
+        try:
+            # Decide without the lock first: taking it creates a lock file in
+            # the live store, which records that stay should not get.
+            if not _archived_spool_prunable(spool_id, _read_archived_spool(spool_id), cutoff):
+                continue
+            with _spool_lock(spool_id, blocking=False) as acquired:
+                if not acquired or os.path.lexists(_get_spool_path(spool_id)):
+                    continue  # busy, or back in the live store, whose sweep decides
+                record = _read_archived_spool(spool_id)
+                if not _archived_spool_prunable(spool_id, record, cutoff):
+                    continue
+                _retire_archived_copy(spool_id)
+                if "owner_episode" in record:
+                    _get_transcript_path(spool_id).unlink(missing_ok=True)
+                _get_lock_path(spool_id).unlink(missing_ok=True)
+        except Exception as exc:
+            logger.warning("spindle: could not prune archived spool %s: %s", spool_id, exc)
 
 
 def _spool_complete_output_path(spool: dict, stdout_path: Path, stderr_path: Path) -> Optional[Path]:
@@ -4907,6 +5707,45 @@ def _supervisor_pass(settled: dict) -> bool:
     return False
 
 
+def _supervisor_archive_settled(settled: dict, refused: dict, limit: Optional[int] = None) -> int:
+    """Archive a few long-settled records from the supervisor's memory; return how many moved.
+
+    Finding candidates reads nothing: they are the records the supervisor
+    already remembers as settled, at stamps older than the archive grace.
+    Each is decided afresh under its guards by _archive_settled_spool. A
+    refusal is remembered at the record's stamp, so a record that stays live
+    for another reason is read once per supervisor lifetime, not every pass.
+    Never raises: archiving must not stop the store owner.
+    """
+    limit = SUPERVISOR_ARCHIVE_BATCH if limit is None else limit
+    for name in set(refused) - set(settled):
+        del refused[name]
+    cutoff_ns = _archive_grace_cutoff_ns()
+    budget = limit * 4
+    moved = 0
+    for name, stamp in list(settled.items()):
+        if moved >= limit or budget <= 0:
+            break
+        if stamp[3] > cutoff_ns or refused.get(name) == stamp:
+            continue
+        budget -= 1
+        spool_id = name.removesuffix(".json")
+        try:
+            refusal = _archive_settled_spool(spool_id)
+        except Exception as exc:
+            logger.exception("spindle: archiving spool %r failed", spool_id)
+            refusal = f"{_ARCHIVE_FAILED}: {exc}"
+        if refusal is None:
+            settled.pop(name, None)
+            refused.pop(name, None)
+            moved += 1
+            continue
+        refused[name] = stamp
+        if refusal.startswith(_ARCHIVE_FAILED):
+            break
+    return moved
+
+
 def _run_store_supervisor(store: str, lock_fd: int) -> None:
     """Own and reconcile one explicit spool store until its idle grace expires."""
     global SPINDLE_DIR, _STORE_LAYOUT
@@ -4923,27 +5762,33 @@ def _run_store_supervisor(store: str, lock_fd: int) -> None:
     idle_since: Optional[float] = None
     owned_fd = lock_fd
     settled: dict = {}
+    archive_refused: dict = {}
 
     try:
         while True:
             if _supervisor_pass(settled):
                 idle_since = None
-            elif idle_since is None:
-                idle_since = time.monotonic()
-            elif time.monotonic() - idle_since >= SUPERVISOR_IDLE_GRACE:
-                # Release the lifetime claim while still holding the control
-                # lock. A waiting launcher then either sees this owner or starts
-                # its replacement; it can never reserve in the gap between the
-                # final empty scan and ownership release.
-                with _supervisor_control_lock():
-                    if not _store_supervision_required():
-                        record = _supervisor_identity(os.getpid(), started_at=started_at)
-                        record["retired_at"] = datetime.now().isoformat()
-                        _write_supervisor_record(record)
-                        os.close(owned_fd)
-                        owned_fd = -1
-                        return
-                    idle_since = None
+            else:
+                # Idle passes move a few long-settled records out of the live
+                # store. That is housekeeping, never work: it does not keep the
+                # owner alive or reset the idle grace.
+                _supervisor_archive_settled(settled, archive_refused)
+                if idle_since is None:
+                    idle_since = time.monotonic()
+                elif time.monotonic() - idle_since >= SUPERVISOR_IDLE_GRACE:
+                    # Release the lifetime claim while still holding the control
+                    # lock. A waiting launcher then either sees this owner or starts
+                    # its replacement; it can never reserve in the gap between the
+                    # final empty scan and ownership release.
+                    with _supervisor_control_lock():
+                        if not _store_supervision_required():
+                            record = _supervisor_identity(os.getpid(), started_at=started_at)
+                            record["retired_at"] = datetime.now().isoformat()
+                            _write_supervisor_record(record)
+                            os.close(owned_fd)
+                            owned_fd = -1
+                            return
+                        idle_since = None
 
             time.sleep(SUPERVISOR_POLL_INTERVAL)
     finally:
@@ -5776,7 +6621,7 @@ def _running_spool_message(spool: dict) -> str:
 def _unspool_sync(spool_id: str) -> str:
     """Synchronous implementation of unspool - auto-detects harness."""
     # Auto-detect harness from spool metadata
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
     if not spool:
         return _unknown_spool_error(spool_id)
 
@@ -5793,7 +6638,7 @@ def _unspool_sync(spool_id: str) -> str:
     else:
         # Claude Code harness (default)
         _check_and_finalize_spool(spool_id)
-        spool = _read_spool(spool_id)
+        spool = _lookup_spool(spool_id)
         if not spool:
             return _unknown_spool_error(spool_id)
         status = spool.get("status")
@@ -5853,7 +6698,7 @@ async def unspool(
     # isn't complete, _unspool_sync returns a short status/error sentinel
     # ("pending", "still running", "failed: ...") - return it verbatim rather
     # than slicing or head/tail-wrapping a sentinel string.
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
     if not spool or spool.get("status") != "complete":
         return raw
 
@@ -5888,15 +6733,16 @@ async def unspool(
     return _budget_result(raw, spool_id)
 
 
-def _spools_sync(include_discovery: bool = False) -> str:
+def _spools_sync(include_discovery: bool = False, include_archived: bool = False) -> str:
     """Synchronous implementation of spools.
 
     include_discovery adds tags, working_dir and harness for the MCP tool, where
     an agent waiting on a blocking spin finds its spool by tag. The CLI keeps
     its original fields so script callers see unchanged output.
+    include_archived adds archived spools, which reads the whole archive.
     """
     _run_store_maintenance()
-    all_spools = _list_spools()
+    all_spools = _list_spools(include_archived=include_archived)
     listing = {}
     for spool in all_spools:
         entry = {
@@ -5915,6 +6761,12 @@ def _spools_sync(include_discovery: bool = False) -> str:
 
 def _spin_drop_sync(spool_id: str) -> str:
     """Synchronous implementation of spin_drop."""
+    if not _get_spool_path(spool_id).exists():
+        # An archived spool is finished. Answer as _spin_drop_locked would,
+        # without creating guard files for it in the live store.
+        archived = _read_archived_spool(spool_id)
+        if archived is not None:
+            return f"Spool {spool_id} is not running (status: {archived.get('status')})"
     deadline = time.monotonic() + SPOOL_TERMINAL_LOCK_TIMEOUT
     with mailbox_guard(SPINDLE_DIR, spool_id):
         while True:
@@ -5928,7 +6780,7 @@ def _spin_drop_sync(spool_id: str) -> str:
 
 def _spin_drop_locked(spool_id: str) -> str:
     """Cancel a spool while its terminal-transition lock is held."""
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
 
     if not spool:
         return _unknown_spool_error(spool_id)
@@ -5947,11 +6799,11 @@ def _spin_drop_locked(spool_id: str) -> str:
 
 def _spool_peek_sync(spool_id: str, lines: int = 50) -> str:
     """Synchronous implementation of spool_peek."""
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
     if not spool:
         return _unknown_spool_error(spool_id)
 
-    stdout_path = _get_output_path(spool_id)
+    stdout_path = _spool_artifact_path(spool_id, ".stdout")
     if not stdout_path.exists():
         message = f"No output yet for spool {spool_id}"
         detail = _provider_lifecycle_detail(spool)
@@ -6023,7 +6875,7 @@ def _spin_wait_sync(
         while True:
             for spool_id in ids:
                 _check_and_finalize_spool(spool_id)
-                spool = _read_spool(spool_id)
+                spool = _lookup_spool(spool_id)
                 if not spool:
                     remaining = [s for s in ids if s != spool_id]
                     return json.dumps(
@@ -6086,7 +6938,7 @@ def _spin_wait_sync(
         while pending:
             for spool_id in list(pending):
                 _check_and_finalize_spool(spool_id)
-                spool = _read_spool(spool_id)
+                spool = _lookup_spool(spool_id)
                 if not spool:
                     return _unknown_spool_error(spool_id)
                 if spool.get("status") == "complete":
@@ -6118,9 +6970,13 @@ def _spin_wait_sync(
 
 
 @mcp.tool()
-async def spools() -> str:
+async def spools(include_archived: bool = False) -> str:
     """
-    List all spools (running and completed).
+    List spools in the live store: everything running or recent.
+
+    Spools that finished and stayed untouched for a week are archived. Every
+    tool that takes a spool ID still finds them; pass include_archived=True to
+    list them here too.
 
     Returns:
         JSON object keyed by spool ID, with status, prompt, tags, working_dir,
@@ -6129,7 +6985,7 @@ async def spools() -> str:
     """
     import asyncio
 
-    return await asyncio.to_thread(_spools_sync, True)
+    return await asyncio.to_thread(_spools_sync, True, include_archived)
 
 
 def _respin_parked_state(original_spool: dict, force_rebuild: bool = False) -> Tuple[list, Optional[str]]:
@@ -6258,7 +7114,7 @@ def _respin_sync(handle: str, prompt: str, rebuild: bool = False) -> str:
 
     # Route to appropriate harness implementation
     if harness == "codex":
-        return _codex_respin_sync(session_id, prompt)
+        return _codex_respin_sync(session_id, prompt, original_spool)
     elif harness == "gemini":
         return _gemini_respin_sync(session_id, prompt, original_spool)
     elif harness == "kimi":
@@ -6529,7 +7385,7 @@ async def _wait_heartbeat(ctx: Optional[Context], elapsed: float, message: str) 
 def _poll_wait_spool(spool_id: str) -> Optional[dict]:
     _check_and_finalize_spool(spool_id)
     # Preserve the previous loops' missing/empty-record behavior.
-    return _read_spool(spool_id) or None
+    return _lookup_spool(spool_id) or None
 
 
 async def _wait_for_spools(
@@ -6871,7 +7727,7 @@ async def spool_search(
         spool_search("triage")              # search both
         spool_search("human review", field="result")  # results only
     """
-    all_spools = _list_spools()
+    all_spools = _list_spools(include_archived=True)
     matches = []
     query_lower = query.lower()
 
@@ -6937,7 +7793,7 @@ async def spool_results(
         spool_results(status="error")        # failed spools
         spool_results(since="1h")            # last hour
     """
-    all_spools = _list_spools()
+    all_spools = _list_spools(include_archived=True)
     now = datetime.now()
 
     # Parse since filter
@@ -7039,7 +7895,7 @@ async def spool_grep(pattern: str, spool_id: Optional[str] = None, context: int 
         # Finalize first so a just-finished spool reports its result, matching
         # unspool's behavior.
         _check_and_finalize_spool(spool_id)
-        spool = _read_spool(spool_id)
+        spool = _lookup_spool(spool_id)
         if not spool:
             return _unknown_spool_error(spool_id)
         result = spool.get("result", "") or ""
@@ -7070,7 +7926,7 @@ async def spool_grep(pattern: str, spool_id: Optional[str] = None, context: int 
             prev = j
         return "\n".join(out)
 
-    all_spools = _list_spools()
+    all_spools = _list_spools(include_archived=True)
     matches = []
 
     for spool in all_spools:
@@ -7119,11 +7975,11 @@ async def spool_peek(spool_id: str, lines: int = 50) -> str:
         spool_peek("abc123")          # see last 50 lines
         spool_peek("abc123", lines=100)  # see last 100 lines
     """
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
     if not spool:
         return _unknown_spool_error(spool_id)
 
-    stdout_path = _get_output_path(spool_id)
+    stdout_path = _spool_artifact_path(spool_id, ".stdout")
 
     def _bg_task_summary() -> Optional[str]:
         """Return a bg-task fallback string if tasks exist, else None."""
@@ -7196,7 +8052,7 @@ async def spool_retry(spool_id: str) -> str:
     Example:
         new_id = spool_retry("abc123")  # retry failed spool
     """
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
 
     if not spool:
         return _unknown_spool_error(spool_id)
@@ -7630,7 +8486,7 @@ async def spool_stats() -> str:
     Example:
         stats = spool_stats()  # {"total": 25, "by_status": {"complete": 10, "error": 2}, ...}
     """
-    all_spools = _list_spools()
+    all_spools = _list_spools(include_archived=True)
 
     stats = {
         "total": len(all_spools),
@@ -7729,7 +8585,7 @@ async def spool_export(
     Export spool results to a file.
 
     Args:
-        spool_ids: Comma-separated spool IDs, or "all" for all spools
+        spool_ids: Comma-separated spool IDs, or "all" for all spools (archived ones included)
         format: Output format - "json" or "md" (markdown)
         output_path: File path to write (default: ~/.spindle/export.{format})
 
@@ -7742,12 +8598,12 @@ async def spool_export(
     """
     # Get spools to export
     if spool_ids.strip().lower() == "all":
-        spools_to_export = _list_spools()
+        spools_to_export = _list_spools(include_archived=True)
     else:
         ids = [s.strip() for s in spool_ids.split(",")]
         spools_to_export = []
         for sid in ids:
-            spool = _read_spool(sid)
+            spool = _lookup_spool(sid)
             if spool:
                 spools_to_export.append(spool)
             else:
@@ -7798,7 +8654,7 @@ async def spool_export(
 
 def _shard_status_sync(spool_id: str) -> str:
     """Synchronous implementation of shard_status."""
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
 
     if not spool:
         return _unknown_spool_error(spool_id)
@@ -7893,12 +8749,12 @@ def _shard_merge_sync(spool_id: str, keep_branch: bool, caller_cwd: str | None) 
     """Serialize merging with both spool and canonical worktree lifecycles."""
     deadline = time.monotonic() + SPOOL_TERMINAL_LOCK_TIMEOUT
     while True:
-        expected_worktree = _spool_worktree_path(_read_spool(spool_id))
+        expected_worktree = _spool_worktree_path(_lookup_spool(spool_id))
         with _worktree_lock(expected_worktree, blocking=False) as worktree_acquired:
             if worktree_acquired:
                 with _spool_lock(spool_id, blocking=False) as spool_acquired:
                     if spool_acquired:
-                        current = _read_spool(spool_id)
+                        current = _lookup_spool(spool_id)
                         if _spool_worktree_path(current) == expected_worktree:
                             return _shard_merge_locked(spool_id, keep_branch, caller_cwd)
         if time.monotonic() >= deadline:
@@ -7911,7 +8767,7 @@ def _shard_merge_locked(spool_id: str, keep_branch: bool, caller_cwd: str | None
     if not caller_cwd:
         return "Error: caller_cwd required. Pass your current working directory to prevent deleting a worktree you're inside of."
 
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
 
     if not spool:
         return _unknown_spool_error(spool_id)
@@ -7956,6 +8812,11 @@ def _shard_merge_locked(spool_id: str, keep_branch: bool, caller_cwd: str | None
     main_repo = Path(worktree_path).parent.parent  # worktrees/name -> repo
     base_branch = _shard_base_branch(spool)
 
+    # Ownership is judged from live files and the record is written below, so
+    # an archived spool comes back into the live store first.
+    spool = _live_record_for_mutation(spool_id, spool)
+    if not spool:
+        return _unknown_spool_error(spool_id)
     # A terminal result can outlive a process group that is still writing into
     # the shard. Resolve that explicit warning before any Git or cleanup work.
     if _spool_blocks_destructive_action(spool):
@@ -8078,12 +8939,12 @@ def _shard_abandon_sync(spool_id: str, keep_branch: bool, caller_cwd: str | None
     deadline = time.monotonic() + SPOOL_TERMINAL_LOCK_TIMEOUT
     with mailbox_guard(SPINDLE_DIR, spool_id):
         while True:
-            expected_worktree = _spool_worktree_path(_read_spool(spool_id))
+            expected_worktree = _spool_worktree_path(_lookup_spool(spool_id))
             with _worktree_lock(expected_worktree, blocking=False) as worktree_acquired:
                 if worktree_acquired:
                     with _spool_lock(spool_id, blocking=False) as spool_acquired:
                         if spool_acquired:
-                            current = _read_spool(spool_id)
+                            current = _lookup_spool(spool_id)
                             if _spool_worktree_path(current) == expected_worktree:
                                 return _shard_abandon_locked(spool_id, keep_branch, caller_cwd)
             if time.monotonic() >= deadline:
@@ -8096,7 +8957,7 @@ def _shard_abandon_locked(spool_id: str, keep_branch: bool, caller_cwd: str | No
     if not caller_cwd:
         return "Error: caller_cwd required. Pass your current working directory to prevent deleting a worktree you're inside of."
 
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
 
     if not spool:
         return _unknown_spool_error(spool_id)
@@ -8165,6 +9026,11 @@ def _shard_abandon_locked(spool_id: str, keep_branch: bool, caller_cwd: str | No
         if main_status.stdout.strip() or merge_head.returncode == 0:
             return f"Error: Spool {spool_id} has unresolved main-checkout merge recovery; shard preserved"
 
+    # Ownership is judged from live files and the record is written below, so
+    # an archived spool comes back into the live store first.
+    spool = _live_record_for_mutation(spool_id, spool)
+    if not spool:
+        return _unknown_spool_error(spool_id)
     is_running = spool.get("status") == "running"
     has_cleanup_warning = bool(spool.get("process_group_cleanup_warning"))
     if is_running:
@@ -8308,13 +9174,15 @@ async def spool_info(spool_id: str) -> str:
     Example:
         spool_info("abc123")  # Get complete spool info
     """
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
     if not spool:
         return _unknown_spool_error(spool_id)
 
     # Add transcript availability info
     if spool.get("session_id"):
-        original_spool = _find_spool_by_session(spool["session_id"])
+        # Any spool with the session names the transcript, as before; an
+        # archived spool with no live sibling is its own match.
+        original_spool = _find_spool_by_session(spool["session_id"]) or spool
         if original_spool:
             transcript_path = _get_transcript_path(original_spool["id"])
             spool["_transcript_available"] = transcript_path.exists()
@@ -9863,7 +10731,7 @@ Your task:
 def _codex_unspool_sync(spool_id: str) -> str:
     """Synchronous implementation of codex_unspool."""
     _check_and_finalize_spool(spool_id)
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
     if not spool:
         return _unknown_spool_error(spool_id)
 
@@ -9880,15 +10748,19 @@ def _codex_unspool_sync(spool_id: str) -> str:
         return f"Spool {spool_id} failed: {spool.get('error', 'Unknown error')}"
 
 
-def _codex_respin_sync(session_id: str, prompt: str) -> str:
-    """Synchronous implementation of codex_respin - continue a Codex session."""
+def _codex_respin_sync(session_id: str, prompt: str, original_spool: Optional[dict] = None) -> str:
+    """Synchronous implementation of codex_respin - continue a Codex session.
+
+    ``original_spool`` is the record respin resolved; it is used when no live
+    spool carries the session (an archived original).
+    """
     # Generate spool ID
     spool_id = "codex-" + str(uuid.uuid4())[:8]
 
     # Resolve every input to restrictive sandbox admission from the source
     # before reserving. A refusal can then publish only its create-only terminal
     # record; it never creates pending ownership or consumes capacity.
-    original_spool = _find_spool_by_session(session_id)
+    original_spool = _find_spool_by_session(session_id) or original_spool
     respin_timeout, timeout_disabled = _replay_launch_timeout(original_spool or {})
 
     # Continue at the tier the session was spun with — a respin must not widen it.
@@ -10741,7 +11613,7 @@ def _gemini_respin_sync(session_id: str, prompt: str, original_spool: dict) -> s
 def _gemini_unspool_sync(spool_id: str) -> str:
     """Synchronous implementation of gemini_unspool."""
     _check_and_finalize_spool(spool_id)
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
     if not spool:
         return _unknown_spool_error(spool_id)
 
@@ -11210,7 +12082,7 @@ def _kimi_respin_sync(
 def _kimi_unspool_sync(spool_id: str) -> str:
     """Synchronous implementation of kimi_unspool - checks Kimi spool status."""
     _check_and_finalize_spool(spool_id)
-    spool = _read_spool(spool_id)
+    spool = _lookup_spool(spool_id)
     if not spool:
         return _unknown_spool_error(spool_id)
 
@@ -11752,6 +12624,14 @@ def _doctor_storage_check() -> dict:
             pass
 
     count = sum(1 for path in store.glob("*.json") if not path.name.startswith("."))
+    try:
+        archived = sum(
+            1
+            for entry in os.scandir(store / SPOOL_ARCHIVE_DIRNAME)
+            if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=False)
+        )
+    except OSError:
+        archived = 0
     unhealthy = _store_health_failures()
     if unhealthy:
         lines = [_store_health_failure_text(item) for item in unhealthy]
@@ -11763,17 +12643,19 @@ def _doctor_storage_check() -> dict:
             lines,
             spool_dir=str(store),
             spools=count,
+            archived_spools=archived,
             ownership_failures=unhealthy,
         )
     return _doctor_result(
         "storage",
         "ok",
-        f"{store} writable, {count} spool record(s)",
+        f"{store} writable, {count} spool record(s), {archived} archived",
         [
             f"override with SPINDLE_HOME (currently {os.environ.get('SPINDLE_HOME', '<unset>, defaulting to ~/.spindle')})"
         ],
         spool_dir=str(store),
         spools=count,
+        archived_spools=archived,
     )
 
 
@@ -13345,8 +14227,11 @@ def main():
     unspool_parser.add_argument("--human", action="store_true", help="Human-readable output instead of JSON")
 
     # spools command - list all
-    spools_parser = subparsers.add_parser("spools", help="List all spools (running and completed)")
+    spools_parser = subparsers.add_parser("spools", help="List spools in the live store (running and recent)")
     spools_parser.add_argument("--human", action="store_true", help="Human-readable output instead of JSON")
+    spools_parser.add_argument(
+        "--include-archived", action="store_true", help="Also list archived spools (finished and untouched for a week)"
+    )
 
     # wait command - wait for spools to complete
     wait_parser = subparsers.add_parser("wait", help="Wait for spools to complete")
@@ -13663,7 +14548,7 @@ def main():
         sys.exit(0)
 
     elif args.command == "spools":
-        result = _spools_sync()
+        result = _spools_sync(include_archived=args.include_archived)
         if args.human:
             # Format as human-readable table
             spools_data = json.loads(result)

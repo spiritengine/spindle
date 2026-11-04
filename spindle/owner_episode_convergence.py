@@ -1394,6 +1394,9 @@ def settle_abandoned_custody(spool_id: str, attester: dict) -> str:
         if not acquired:
             return f"Error: Refusing to repair spool {spool_id!r}: record lock is unavailable."
         record = spindle._read_spool(spool_id)
+        if record is None and spindle._restore_archived_spool(spool_id):
+            # An archived spool is judged like a kept one, from live files.
+            record = spindle._read_spool(spool_id)
         if record is None:
             return f"Error: Refusing to repair spool {spool_id!r}: record is missing."
         identity_refusal = _abandoned_custody_identity_refusal(spool_id, record)

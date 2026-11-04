@@ -359,10 +359,11 @@ The saved transcript remains available for manual reconstruction in a new conver
 spin_drop(spool_id)
 ```
 
-### List all spools
+### List spools
 
 ```
-spools()
+spools()                       # running and recent
+spools(include_archived=True)  # also spools archived after a week untouched
 ```
 
 ### Large results
@@ -629,7 +630,7 @@ for `spin`.
 
 | Tool | Purpose |
 |------|---------|
-| `spools()` | List all spools |
+| `spools(include_archived?)` | List running and recent spools; `include_archived=True` adds archived ones |
 | `spin_wait(spool_ids?, mode?, timeout?, time?)` | Block until spools complete, or wait for duration |
 | `spin_sleep(duration)` | Sleep for a duration (90m, 2h, 30s, HH:MM) |
 | `spin_drop(spool_id)` | Cancel by killing process |
@@ -777,7 +778,7 @@ Environment variables:
 | `SPINDLE_UNSPOOL_MAX_CHARS` | `50000` | Results longer than this are truncated to head+tail by `unspool()` |
 | `SPINDLE_UNSPOOL_HEAD_CHARS` | `12000` | Chars kept from the start of a truncated result |
 | `SPINDLE_UNSPOOL_TAIL_CHARS` | `12000` | Chars kept from the end of a truncated result |
-| `SPINDLE_SPOOL_RETENTION_HOURS` | unset (keep everything) | Optional limit: hours after creation before a finished spool's record and captures are deleted. Spools still running, holding a preserved shard, or owing cleanup are kept regardless. Looking up a missing spool names the limit, or says none is set |
+| `SPINDLE_SPOOL_RETENTION_HOURS` | unset (keep everything) | Optional limit: hours after creation before a finished spool's record and captures are deleted, archived ones included. Spools still running, holding a preserved shard, or owing cleanup are kept regardless. Looking up a missing spool names the limit, or says none is set |
 
 Storage location: `~/.spindle/spools/`, or `$SPINDLE_HOME/spools/` when set.
 The spool store must be on a persistent local filesystem. Network and
@@ -811,7 +812,12 @@ filesystem semantics above.
    unless `wait=False`. **unspool()** reads a spool's saved result at any time
    and never waits
 5. Records persist as JSON files, so results stay readable across server
-   restarts until cleanup removes them (see Limits)
+   restarts until cleanup removes them (see Limits). A spool that finished,
+   owes nothing and has not changed for a week moves with its output into
+   `~/.spindle/spools/archive/<id>/`, so the checks that run on every launch
+   and CLI command read only recent records. Every tool that takes a spool ID
+   still finds an archived spool; `spools()` lists it only with
+   `include_archived=True`
 
 For shards:
 1. A git worktree is created with a new branch
@@ -821,7 +827,7 @@ For shards:
 ## Limits
 
 - Max 15 concurrent spools (configurable via `SPINDLE_MAX_CONCURRENT`)
-- Finished spools are kept until removed; set `SPINDLE_SPOOL_RETENTION_HOURS` to delete them after that many hours
+- Finished spools are kept until removed (after a week untouched they move to the archive); set `SPINDLE_SPOOL_RETENTION_HOURS` to delete them after that many hours
 - If a spool's owner and watchdog both die before publishing cleanup proof,
   Spindle does not guess an outcome: `spindle doctor` lists the spool, and
   `spindle repair <spool_id> --attest-dead` settles it as `abandoned`

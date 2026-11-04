@@ -12302,7 +12302,7 @@ class TestRespinHandleResolution:
         thread_id = "019e3e07-0ee2-7770-bebc-7acbf2b14542"
         captured = {}
 
-        def fake_codex_respin(session_id, prompt):
+        def fake_codex_respin(session_id, prompt, original_spool=None):
             captured["session_id"] = session_id
             captured["prompt"] = prompt
             return "codex-newspool"
@@ -12335,7 +12335,7 @@ class TestRespinHandleResolution:
             )
             with patch(
                 "spindle._codex_respin_sync",
-                side_effect=lambda sid, p: captured.update(session_id=sid) or "codex-new",
+                side_effect=lambda sid, p, original=None: captured.update(session_id=sid) or "codex-new",
             ):
                 result = _respin_sync(thread_id, "more work")
 
@@ -12471,7 +12471,7 @@ class TestRespinHandleResolution:
         thread_id = "019e3e07-0ee2-7770-bebc-7acbf2b14542"
         captured = {}
 
-        def fake_codex_respin(session_id, prompt):
+        def fake_codex_respin(session_id, prompt, original_spool=None):
             captured["session_id"] = session_id
             captured["prompt"] = prompt
             return "codex-resumed"
