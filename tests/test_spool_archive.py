@@ -16,6 +16,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -701,6 +702,209 @@ def test_full_store_scans_read_only_the_live_store(episode, monkeypatch):
     settled = {}
     spindle._supervisor_pass(settled)
     assert all(name == "recent.json" for name in settled)
+
+
+# --- a move landing inside a scan (fell r1, finding-20261104-3rq8) -----------------
+#
+# Full-store scans read every live record first and probe ownership after. A
+# move takes the record and then its ownership files, so probing a snapshot
+# read before the move finds the .process-owner path missing, which reads as
+# broken (store_unhealthy) or held (capacity) ownership.
+
+
+def archive_during_first_probe(monkeypatch, probe_name: str, sid: str) -> dict:
+    """Archive *sid* the first time a scan probes it, so the probe sees a stale snapshot."""
+    real = getattr(spindle, probe_name)
+    state = {"moved": False, "inside": False}
+
+    def probe(spool, *args, **kwargs):
+        if not state["moved"] and not state["inside"] and isinstance(spool, dict) and spool.get("id") == sid:
+            state["inside"] = True  # the move runs the same probes on the live record
+            try:
+                assert spindle._archive_settled_spool(sid) is None
+            finally:
+                state["inside"] = False
+            state["moved"] = True
+        return real(spool, *args, **kwargs)
+
+    monkeypatch.setattr(spindle, probe_name, probe)
+    return state
+
+
+def test_a_record_archived_inside_the_capacity_scan_does_not_count(episode, monkeypatch):
+    episode("moving")
+    state = archive_during_first_probe(monkeypatch, "_spool_holds_capacity", "moving")
+    assert spindle._count_running() == 0
+    assert state["moved"]
+
+
+def test_a_record_archived_inside_the_health_scan_is_not_unhealthy(episode, monkeypatch):
+    episode("moving")
+    state = archive_during_first_probe(monkeypatch, "_reconcile_spool_ownership", "moving")
+    assert spindle._store_health_failures() == []
+    assert state["moved"]
+
+
+@pytest.mark.parametrize("probe_name", ["_reconcile_spool_ownership", "_spool_holds_capacity"])
+def test_a_reservation_is_not_refused_by_a_record_archived_inside_its_checks(episode, monkeypatch, probe_name):
+    episode("moving")
+    state = archive_during_first_probe(monkeypatch, probe_name, "moving")
+    monkeypatch.setattr(spindle, "MAX_CONCURRENT", 1)
+    assert spindle._try_reserve_slot_and_create("newspool") == (True, None)
+    assert state["moved"]
+
+
+def test_a_live_record_with_broken_ownership_still_makes_the_store_unhealthy(episode):
+    # The re-check confirms what is really there: a lock file missing beside a
+    # record that is still live is a real defect, and a reservation refuses.
+    episode("broken")
+    (store() / "broken.process-owner").unlink()
+    failures = spindle._store_health_failures()
+    assert [failure["spool_id"] for failure in failures] == ["broken"]
+    assert spindle._count_running() == 1
+    ok, error = spindle._try_reserve_slot_and_create("newspool")
+    assert ok is False and "Spool store unhealthy" in error
+
+
+def test_a_running_spool_still_holds_capacity():
+    legacy("working", status="running", pid=os.getpid())
+    assert spindle._count_running() == 1
+
+
+@pytest.mark.parametrize("operation", ["shard_abandon", "shard_merge"])
+def test_a_record_archived_inside_a_shard_operations_scan_is_not_running_there(
+    operation, episode, tmp_path, monkeypatch
+):
+    worktree = tmp_path / "repo" / "worktrees" / "target"
+    worktree.mkdir(parents=True)
+    legacy("target", days=0, shard={"worktree_path": str(worktree), "branch_name": "shard-target"})
+    record = episode("neighbour")
+    record["working_dir"] = str(worktree)
+    spindle._write_spool("neighbour", record)
+    age_spool("neighbour")
+    monkeypatch.setattr(spindle, "_cleanup_shard", lambda *args, **kwargs: True)
+    state = archive_during_first_probe(monkeypatch, "_spool_blocks_destructive_action", "neighbour")
+    answer = asyncio.run(tool(operation)("target", caller_cwd=str(tmp_path)))
+    assert state["moved"]
+    assert "neighbour" not in answer, answer
+
+
+def test_the_supervisor_does_not_stay_awake_for_a_record_archived_inside_its_pass(episode, monkeypatch):
+    episode("moving")
+    stale = list(spindle._unsettled_spool_records({}))
+    assert spindle._archive_settled_spool("moving") is None
+    monkeypatch.setattr(spindle, "_unsettled_spool_records", lambda settled, seen=None: iter(stale))
+    assert spindle._supervisor_pass({}) is False
+
+
+def test_reservation_checks_racing_a_concurrent_archiver_see_a_healthy_idle_store(episode):
+    # The reviewer's probe: 5 of 30 reservation checks refused as unhealthy
+    # while a supervisor-style archiver moved a backlog.
+    ids = [f"backlog{index:02d}" for index in range(30)]
+    for sid in ids:
+        episode(sid)
+    done = threading.Event()
+    errors, refusals = [], []
+
+    def archiver():
+        # Like a pass, retry a refusal later. A refusal here is a probe of the
+        # same ownership lock by the checker at the same instant (both take it
+        # without blocking to test it), which reads as held for that instant.
+        try:
+            for sid in ids:
+                for _attempt in range(50):
+                    refusal = spindle._archive_settled_spool(sid)
+                    if refusal is None:
+                        break
+                    refusals.append(refusal)
+                    time.sleep(0.001)
+                time.sleep(0.002)
+        except BaseException as exc:  # surfaced below
+            errors.append(exc)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=archiver)
+    worker.start()
+    checks, unhealthy, counted = 0, [], []
+    while not done.is_set() or checks == 0:
+        failures = spindle._store_health_failures()
+        running = spindle._count_running()
+        checks += 1
+        if failures:
+            unhealthy.append(failures)
+        if running:
+            counted.append(running)
+    worker.join()
+    assert errors == []
+    assert set(refusals) <= {"holds capacity", "ownership is not released"}
+    assert all(spindle._spool_is_archived(sid) for sid in ids)
+    assert (unhealthy, counted) == ([], []), f"{len(unhealthy)} unhealthy and {len(counted)} over-counted of {checks}"
+
+
+def test_lookup_reads_again_when_the_record_vanished_and_came_back(monkeypatch):
+    # _read_spool checks existence and then opens: a move between the two and a
+    # restore before _lookup_spool's own check made a present spool "unknown".
+    record = legacy("bouncing")
+    real = spindle._read_spool
+    calls = []
+
+    def missing_once(sid):
+        calls.append(sid)
+        return None if len(calls) == 1 else real(sid)
+
+    monkeypatch.setattr(spindle, "_read_spool", missing_once)
+    assert spindle._unspool_sync("bouncing") == record["result"]
+
+
+def test_listing_with_the_archive_keeps_a_spool_restored_between_its_reads(monkeypatch):
+    legacy("returning")
+    archive("returning")
+    real = spindle._iter_archived_spools
+
+    def restore_first():
+        # The live store was read before this; the restore links the record
+        # back and retires the archived copy before the archive is read.
+        with spindle._spool_lock("returning"):
+            assert spindle._restore_archived_spool("returning")
+        return real()
+
+    monkeypatch.setattr(spindle, "_iter_archived_spools", restore_first)
+    assert [spool["id"] for spool in spindle._list_spools(include_archived=True)] == ["returning"]
+
+
+def test_a_record_the_checks_cannot_assess_stays_live_and_does_not_stop_the_pass():
+    legacy("malformed", owner_convergence={"format": "x", "obligations": {"natural_transcript": "not a mapping"}})
+    legacy("fine")
+    assert "could not be assessed" in spindle._archive_settled_spool("malformed")
+    assert spindle._archive_settled_spools() == 1
+    assert spindle._get_spool_path("malformed").exists()
+    assert spindle._spool_is_archived("fine")
+
+
+def test_a_file_that_is_no_spool_record_gets_no_lock_file():
+    for name, text in (("export", json.dumps([{"id": "a"}])), ("garbled", "{not json")):
+        (store() / f"{name}.json").write_text(text)
+        age(store() / f"{name}.json")
+    assert spindle._archive_settled_spools() == 0
+    assert not (store() / "export.lock").exists()
+    assert not (store() / "garbled.lock").exists()
+
+
+def test_records_that_stay_live_for_record_level_reasons_cost_no_lock_and_no_probe(tmp_path, monkeypatch, episode):
+    worktree = tmp_path / "still-here"
+    worktree.mkdir()
+    legacy("pinned", process_group_cleanup_warning="unresolved")
+    legacy("sharded", shard={"worktree_path": str(worktree)})
+    legacy("owing", owner_convergence=PENDING_OBLIGATION)
+    legacy("young", days=0)
+    record = episode("status-only")
+    record.pop("terminal_origin")
+    spindle._write_spool("status-only", record)
+    age_spool("status-only")
+    monkeypatch.setattr(spindle, "_spool_lock", lambda *args, **kwargs: pytest.fail("locked"))
+    monkeypatch.setattr(spindle, "_spool_holds_capacity", lambda spool: pytest.fail("probed"))
+    assert spindle._archive_settled_spools() == 0
 
 
 # --- who moves records, and how much per pass ------------------------------------

@@ -1472,8 +1472,14 @@ def test_both_capacity_apis_route_every_record_through_the_classifier(episode_st
     monkeypatch.setattr(spindle, "classify_owner_episode", classify, raising=False)
 
     assert spindle._count_running() == expected_count
-    assert sorted(seen) == sorted(expected_ids)
-    assert len(seen) == len(expected_ids)
+    # A record found holding capacity is read again and classified a second
+    # time before it counts, in case an archive move took it after the scan
+    # read it (spindle._confirm_on_live_record); a retireable one is classified
+    # once. Every record still goes through the classifier.
+    assert sorted(set(seen)) == sorted(expected_ids)
+    assert {spool_id: seen.count(spool_id) for spool_id in expected_ids} == {
+        spool_id: 1 if states[spool_id] == "retireable" else 2 for spool_id in expected_ids
+    }
 
     seen.clear()
     assert active_spool_count(records) == expected_count
