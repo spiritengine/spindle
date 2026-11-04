@@ -376,6 +376,34 @@ def test_module_docstring_describes_the_current_product():
     assert "Claude Code to Claude Code" not in spindle.__doc__
 
 
+async def test_triage_reserves_a_detached_spool_for_the_worktree(tmp_path, monkeypatch):
+    # triage called _spin_sync with one positional argument too few (env), so
+    # every call raised TypeError before reserving anything.
+    worktree = tmp_path / "repo" / "worktrees" / "orphan-1"
+    worktree.mkdir(parents=True)
+    started = []
+
+    def start(spool, cmd, cwd, env, stdin_path=None):
+        started.append((spool, cmd, cwd, env))
+        return None
+
+    monkeypatch.setattr(spindle, "_start_spool_process", start)
+    monkeypatch.setattr(spindle, "_start_spool_monitor", lambda spool_id: None)
+    async with Client(spindle.mcp) as client:
+        response = await client.call_tool("triage", {"worktree_path": str(worktree)})
+    sid = response.content[0].text
+    [(spool, cmd, cwd, env)] = started
+    assert spool["id"] == sid
+    reserved = spindle._read_spool(sid)
+    assert reserved["status"] == "pending"
+    assert reserved["tags"] == ["triage"]
+    assert spool["permission"] == "careful"
+    assert spool["working_dir"] == cwd == str(worktree.resolve())
+    assert spool["shard"] is None
+    assert spool["env"] is None and env is None
+    assert "skein shard tender orphan-1 " in spool["prompt"]
+
+
 async def test_structured_saved_result_uses_unspool_coercion(launch_store):
     async with Client(spindle.mcp) as client:
         task = asyncio.create_task(client.call_tool("spin", {"prompt": "work", "working_dir": "/project"}))

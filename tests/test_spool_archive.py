@@ -987,11 +987,13 @@ def launch_kimi_respin(tmp_path, monkeypatch):
     return spindle._kimi_respin_sync("k-1", "next", original)
 
 
-# triage launches through _spin_sync, whose ID path claude_spin covers; the
-# triage tool itself has failed with a TypeError since e80a40a (it omits
-# _spin_sync's env argument), on master too, so it cannot be driven here.
+def launch_triage(tmp_path, monkeypatch):
+    return asyncio.run(tool("triage")(str(tmp_path)))
+
+
 RESERVING_LAUNCHES = {
     "claude_spin": ("abcdef12", launch_claude_spin),
+    "triage": ("abcdef12", launch_triage),
     "claude_respin": ("abcdef12", launch_claude_respin),
     "retry": ("abcdef12", launch_retry),
     "codex_spin": ("codex-abcdef12", launch_codex_spin),

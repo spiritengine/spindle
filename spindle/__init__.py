@@ -9350,18 +9350,20 @@ Always tender something - even abandoned work should be tendered with a note exp
 
 If status is `incomplete` and work is worth continuing, create a brief for the remaining work."""
 
+    # By keyword, so a parameter added to _spin_sync cannot shift these again.
     return await asyncio.to_thread(
         _spin_sync,
-        prompt,
-        "careful",  # permission - needs git, skein commands
-        False,  # shard
-        None,  # system_prompt
-        worktree_path,  # working_dir
-        None,  # allowed_tools
-        "triage",  # tags
-        None,  # model
-        None,  # timeout
-        True,  # skeinless
+        prompt=prompt,
+        permission="careful",  # needs git and skein commands
+        shard=False,
+        system_prompt=None,
+        working_dir=worktree_path,
+        allowed_tools=None,
+        tags="triage",
+        model=None,
+        timeout=None,
+        skeinless=True,
+        env=None,
     )
 
 
