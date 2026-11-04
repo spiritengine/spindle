@@ -1689,8 +1689,52 @@ def _write_spool(spool_id: str, data: dict) -> None:
     _fsync_directory_after_publication(path.parent)
 
 
+# Store files this process has already reported as holding JSON that is not a
+# spool record. Each is reported once, not on every scan that passes it.
+_NON_RECORD_FILES_REPORTED: set = set()
+_NON_RECORD_REPORT_LOCK = threading.Lock()
+
+_JSON_VALUE_KINDS = {
+    list: "an array",
+    str: "a string",
+    int: "a number",
+    float: "a number",
+    bool: "a boolean",
+    type(None): "null",
+}
+
+
+def _spool_record_or_none(path, value) -> Optional[dict]:
+    """*value* if it is a spool record, which is a JSON object; otherwise None.
+
+    Anything else parsed from a ``*.json`` file in the store (the list a
+    default spool_export used to write there, a stray string or number) is
+    not a record. Every scan and lookup skips it, as they skip a file that
+    does not parse, and leaves it where it is. The first sighting in each
+    process is logged with the path, so the file can be moved out.
+    """
+    if isinstance(value, dict):
+        return value
+    key = str(path)
+    with _NON_RECORD_REPORT_LOCK:
+        first = key not in _NON_RECORD_FILES_REPORTED
+        _NON_RECORD_FILES_REPORTED.add(key)
+    if first:
+        logger.warning(
+            "spindle: ignoring %s: it holds %s, not a spool record (a JSON object); move it out of the spool store",
+            path,
+            _JSON_VALUE_KINDS.get(type(value), "a JSON value that is not an object"),
+        )
+    return None
+
+
 def _read_spool(spool_id: str) -> Optional[dict]:
-    """Read spool data from disk."""
+    """Read spool data from disk.
+
+    Returns whatever the file parses to, object or not: custody and repair
+    code tell a record that is not a JSON object apart from a missing one.
+    Lookups on behalf of callers go through _lookup_spool, which does not.
+    """
     path = _get_spool_path(spool_id)
     if not path.exists():
         return None
@@ -1721,7 +1765,9 @@ def _lookup_spool(spool_id: str) -> Optional[dict]:
     for _attempt in range(3):
         spool = _read_spool(spool_id)
         if spool is not None:
-            return spool
+            # A live file that parses to something other than an object is not
+            # a record; it answers like one that does not parse, unmasked.
+            return _spool_record_or_none(_get_spool_path(spool_id), spool)
         if _get_spool_path(spool_id).exists():
             if present_but_unread:
                 return None  # two reads agree: it is there and does not parse
@@ -1867,8 +1913,12 @@ def _worktree_lock(worktree_path: Optional[str], blocking: bool = True) -> Gener
             os.close(lock_fd)
 
 
-def _live_spool_entries(skip: frozenset = frozenset()) -> list[tuple[Path, object]]:
-    """(path, parsed JSON) for each readable *.json in the live store, except the names in *skip*."""
+def _live_spool_entries(skip: frozenset = frozenset()) -> list[tuple[Path, dict]]:
+    """(path, record) for each spool record in the live store, except the names in *skip*.
+
+    A file that does not parse, or parses to something other than a JSON
+    object, is not a record and is skipped (see _spool_record_or_none).
+    """
     if not SPINDLE_DIR.exists():
         return []
 
@@ -1878,9 +1928,12 @@ def _live_spool_entries(skip: frozenset = frozenset()) -> list[tuple[Path, objec
             continue
         try:
             with open(path) as f:
-                entries.append((path, json.load(f)))
+                value = json.load(f)
         except Exception:
-            pass
+            continue
+        record = _spool_record_or_none(path, value)
+        if record is not None:
+            entries.append((path, record))
     return entries
 
 
@@ -4372,8 +4425,8 @@ def _cleanup_old_spools() -> None:
                 if not acquired:
                     continue
                 with open(path) as f:
-                    data = json.load(f)
-                if data.get("id", spool_id) != spool_id:
+                    data = _spool_record_or_none(path, json.load(f))
+                if data is None or data.get("id", spool_id) != spool_id:
                     continue
                 # Startup recovery owns classification of live reservations.
                 # Never delete them merely because their creation timestamp is
@@ -5832,17 +5885,17 @@ def _unsettled_spool_records(settled: dict, seen: Optional[set] = None):
             with open(entry.path) as f:
                 stamp = _record_stamp(os.fstat(f.fileno()))
                 try:
-                    record = json.load(f)
+                    record = _spool_record_or_none(entry.path, json.load(f))
                 except ValueError:
                     record = None
         except Exception:
             settled.pop(name, None)
             continue
-        if not isinstance(record, dict):
-            # Not a spool record: corrupt, or another tool's JSON such as the
-            # list a default spool_export writes into the store. Skipped like
-            # _list_spools skips unparseable files, and remembered by stamp so
-            # a large one is not parsed again every pass.
+        if record is None:
+            # Not a spool record: corrupt, or JSON that is not an object, such
+            # as the list a default spool_export used to write into the store.
+            # Skipped like _list_spools skips it, and remembered by stamp so a
+            # large one is not parsed again every pass.
             if _stamp_old_enough(stamp):
                 settled[name] = stamp
             continue
@@ -8791,7 +8844,8 @@ async def spool_export(
     Args:
         spool_ids: Comma-separated spool IDs, or "all" for all spools (archived ones included)
         format: Output format - "json" or "md" (markdown)
-        output_path: File path to write (default: ~/.spindle/export.{format})
+        output_path: File path to write (default: export.{format} in ~/.spindle,
+            or in $SPINDLE_HOME when set; never inside the spool store)
 
     Returns:
         Path to exported file
@@ -8844,11 +8898,12 @@ async def spool_export(
         content = json.dumps(spools_to_export, indent=2)
         ext = "json"
 
-    # Write file
+    # Write file. The default sits beside the spool store, in SPINDLE_HOME,
+    # never in it: every *.json in the store is read as a spool record.
     if output_path:
         path = Path(output_path)
     else:
-        path = SPINDLE_DIR / f"export.{ext}"
+        path = SPINDLE_DIR.parent / f"export.{ext}"
 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)

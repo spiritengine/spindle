@@ -237,6 +237,16 @@ is the supported platform.
 - The MCP `triage` tool raised `TypeError` on every call since 2026-01-01: it
   passed one argument too few when the launch function gained an `env`
   parameter. It now launches its detached spool and returns the ID.
+- A JSON `spool_export` without `output_path` wrote `export.json` into the
+  spool store instead of `~/.spindle/`, where its docstring said it would go,
+  and every scan then read that list as a spool record: every CLI command, and
+  the service at start, failed with `AttributeError: 'list' object has no
+  attribute 'get'` until the file was removed. The default export, JSON or
+  Markdown, now goes to `~/.spindle/export.<format>` (or `$SPINDLE_HOME`). A
+  JSON file in the store that is not an object is no longer read as a record:
+  scans and lookups skip it, as they skip a file that does not parse, and each
+  process logs its path once. A file an older version left there does no harm
+  and can be moved out.
 - Running spool owners accumulated zombie processes. Every process the agent
   left behind (a shell's `cmd &`, a finished git or python child) became a
   zombie under the owner until the spool ended; long-running spools left
@@ -297,11 +307,6 @@ is the supported platform.
 
 ### Known issues
 
-- A JSON `spool_export` without `output_path` writes `export.json` into the
-  spool store, not `~/.spindle/` as its docstring says. Every scan then reads
-  it as a spool record, and every CLI command, and the service at start, fails
-  with `AttributeError: 'list' object has no attribute 'get'`. Pass
-  `output_path`; if it has happened, delete `~/.spindle/spools/export.json`.
 - A Codex command that matches a saved `prefix_rule(..., decision="allow")`
   in `$CODEX_HOME/rules/` runs outside codex's sandbox at every tier, even with
   approval `never`. Outside a shard nothing bounds it; inside a shard Spindle's
