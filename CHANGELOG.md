@@ -91,7 +91,8 @@ is the supported platform.
   `SPINDLE_SPOOL_RETENTION_HOURS` sets an optional limit in hours; a value
   that is not a positive number logs a warning and keeps everything. Spools
   still running, holding a preserved shard or owing cleanup are kept whatever
-  the limit. Transcripts are not covered (see Known issues).
+  the limit. With a limit set, an episode record's transcript goes with it;
+  other transcripts are not covered (see Known issues).
 - A missing spool's error keeps its old text as a prefix and says why, for
   every tool that takes an ID: `Error: Unknown spool_id 'x': no record exists;
   ...` names the retention limit when one is set, or says none is set and that
@@ -244,8 +245,9 @@ is the supported platform.
   attribute 'get'` until the file was removed. The default export, JSON or
   Markdown, now goes to `~/.spindle/export.<format>` (or `$SPINDLE_HOME`). A
   JSON file in the store that is not an object is no longer read as a record:
-  scans and lookups skip it, as they skip a file that does not parse, and each
-  process logs its path once. A file an older version left there does no harm
+  scans and lookups by ID skip it, as they skip a file that does not parse, and
+  each process logs its path once. (`spin_wait` and single-spool grep still
+  error if you name such a file as a spool ID.) A file an older version left there does no harm
   and can be moved out.
 - Running spool owners accumulated zombie processes. Every process the agent
   left behind (a shell's `cmd &`, a finished git or python child) became a
@@ -325,7 +327,8 @@ is the supported platform.
 - A Claude spool whose tool calls were refused by its permission tier is
   recorded `complete`, even when its final turn asks for approval; the
   refusals are not surfaced.
-- Transcripts in `spools/transcripts/` are never deleted, and the store's
+- Transcripts in `spools/transcripts/` are kept indefinitely unless a retention
+  limit removes an episode record's transcript with it, and the store's
   `supervisor.log` is never rotated; on a busy machine they hold most of the
   store's disk. A record whose `created_at` carries a timezone is never
   deleted by a retention limit.
