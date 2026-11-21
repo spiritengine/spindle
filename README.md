@@ -717,15 +717,27 @@ All fields are optional except that the file must parse as a JSON object:
 
 ### Secret resolution
 
-Every string value is resolved fresh at spawn time (so rotated secrets take
-effect on respin):
+`base_url`, `api_key`, `config_dir`, each `env` value, and each `extra_args`
+element are resolved fresh at spawn time (so rotated secrets take effect on
+respin):
 
-1. `${ENV_VAR}` is expanded from the environment; an unset var is left literal
-   and a warning is logged.
-2. A value containing `op://` is resolved via `strongbox inject` (if `strongbox`
+1. Spindle reads `$SPINDLE_HOME/env` (default `~/.spindle/env`) as an optional
+   systemd-EnvironmentFile-style list of `NAME=value` assignments. Values from
+   this file override variables inherited by the Spindle process, matching the
+   historical systemd service. An explicit per-spin `env` assignment overrides
+   the same final child variable after profile resolution; it is persisted in
+   the spool record, so it is not a `${VAR}` template source for profile secrets.
+2. `${ENV_VAR}` is expanded from that combined environment. If a referenced
+   variable is unset, launch fails before a spool is created and names the
+   profile, variable, and env-file path.
+3. A value containing `op://` is resolved via `strongbox inject` (if `strongbox`
    is on PATH) or `op inject` (if `op` is on PATH); if neither exists it's left
    literal. This keeps 1Password/strongbox an optional convenience — the
    `${ENV}` path needs no external tool.
+
+The same env file is added only to the in-memory child-process environment for
+all built-in harnesses, including Gemini's `GEMINI_API_KEY`, and on respin. Its
+values are not written to spool records or emitted by Spindle.
 
 See [examples/profiles/anthropic-compatible/](examples/profiles/anthropic-compatible/)
 for a worked example and the full schema reference.
@@ -933,6 +945,9 @@ Environment variables:
 | `SPINDLE_SPOOL_RETENTION_HOURS` | unset (keep everything) | Optional limit: hours after creation before a finished spool's record and captures are deleted. Spools still running, holding a preserved shard, or owing cleanup are kept regardless. Looking up a missing spool names the limit, or says none is set |
 
 Storage location: `~/.spindle/spools/`, or `$SPINDLE_HOME/spools/` when set.
+The optional `$SPINDLE_HOME/env` file supplies child-process environment
+variables to CLI, stdio MCP, and HTTP MCP launches with the precedence described
+under [Secret resolution](#secret-resolution).
 The spool store must be on a persistent local filesystem. Network and
 distributed filesystems (such as NFS, SMB/CIFS, and CephFS), network-backed
 FUSE or object-storage mounts, VM shared folders, container writable overlay

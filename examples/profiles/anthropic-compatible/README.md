@@ -46,9 +46,16 @@ Every string value (`base_url`, `api_key`, `config_dir`, each `env` value, each
 `extra_args` element) is resolved at **spawn time**, fresh on every spin and
 respin (so rotated secrets take effect):
 
-1. `${ENV_VAR}` is expanded from the environment. An unset variable is left as
-   the literal `${VAR}` and a warning is logged — nothing crashes.
-2. If the resolved value contains `op://`, it is passed through
+1. Spindle reads `$SPINDLE_HOME/env` (default `~/.spindle/env`) as optional
+   `NAME=value` assignments. The file overrides the inherited process
+   environment, matching the historical systemd service. An explicit per-spin
+   `env` assignment overrides the same final child variable after profile
+   resolution; it is persisted in the spool record, so it is not a `${VAR}`
+   template source for profile secrets.
+2. `${ENV_VAR}` is expanded from that combined environment. An unset variable
+   fails launch immediately with an error naming this profile, the variable,
+   and the env file; no spool is started.
+3. If the resolved value contains `op://`, it is passed through
    `strongbox inject` (if the `strongbox` binary is on PATH), else `op inject`
    (if `op` is on PATH). If neither exists, the value is left literal and a
    warning is logged. This keeps strongbox/1Password an **optional** local
