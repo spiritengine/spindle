@@ -5458,7 +5458,8 @@ class TestKimiHarness:
             # Edit the file after preflight, so the final merge must enforce the filter.
             env_file.write_text("LD_LIBRARY_PATH=/file/library\nFILE_SETTING=kept\nKIMI_API_KEY=file-key\n")
             with patch("spindle.subprocess.Popen", return_value=MagicMock(pid=12345)) as popen:
-                pid = spawn_detached(spool_id, ["/bin/true"], cwd, env)
+                pid = spawn_detached(spool_id, cmd, cwd, env)
+                assert Path(popen.call_args.args[0][-len(cmd) + 2]).name == "kimi_box.py"
             captured_env.append(popen.call_args.kwargs["env"])
             return pid
 
@@ -5718,7 +5719,7 @@ class TestKimiHarness:
 
         assert "--thinking" not in captured_cmd
 
-    def test_kimi_respin_replays_recorded_boundary_and_execution_cwd(self, tmp_path):
+    def test_kimi_respin_replays_recorded_boundary_and_execution_cwd(self, tmp_path, monkeypatch):
         fake_home = tmp_path.parent / f"{tmp_path.name}-home"
         kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
@@ -5726,14 +5727,21 @@ class TestKimiHarness:
         worktree = tmp_path / "worktree"
         source.mkdir()
         worktree.mkdir()
+        env_file = tmp_path / "env"
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+        monkeypatch.delenv("BASH_ENV", raising=False)
+        monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
         captured = {}
         spawn_detached = spindle._spawn_detached
 
         def fake_spawn(spool_id, cmd, cwd, env=None):
             captured["cmd"] = list(cmd)
             captured["cwd"] = cwd
+            env_file.write_text(
+                f"BASH_ENV=/file/startup\nLD_LIBRARY_PATH=/file/library\nFILE_SETTING=kept\nKIMI_CODE_HOME={source}\n"
+            )
             with patch("spindle.subprocess.Popen", return_value=MagicMock(pid=12345)) as popen:
-                pid = spawn_detached(spool_id, ["/bin/true"], cwd, env)
+                pid = spawn_detached(spool_id, cmd, cwd, env)
             captured["env"] = popen.call_args.kwargs["env"]
             return pid
 
@@ -5789,6 +5797,11 @@ class TestKimiHarness:
         assert captured["cmd"][4] == "/usr/bin/bwrap"
         assert captured["cmd"][captured["cmd"].index("--chdir") + 1] == str(worktree.resolve())
         assert captured["env"]["HOME"] == str(fake_home)
+        assert captured["env"]["KIMI_CODE_HOME"] == str(kimi_state)
+        assert captured["env"]["KIMI_CODE_SESSION_LOCK"] == "1"
+        assert captured["env"]["FILE_SETTING"] == "kept"
+        assert captured["env"]["BASH_ENV"] == ""
+        assert captured["env"]["LD_LIBRARY_PATH"] == ""
         assert captured["env"]["LD_PRELOAD"] == ""
         assert captured["env"]["ENV"] == ""
         assert captured["env"]["SHELLOPTS"] == ""

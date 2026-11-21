@@ -163,8 +163,21 @@ Kimi removes its own session lock during normal termination. If the CLI is
 killed before it can release the lock, the relay waits for process exit and
 empties only the matching lock inode, allowing Kimi to reclaim it on the next
 launch. A newer lock published at the same name has a different inode and
-remains untouched. Ambiguous PID 2 locks left by the old wrapper are outside
-the relay's ownership and must be checked separately. Kimi also uses the
+remains untouched.
+
+Before allowing the CLI to start, the relay records its identity and the
+box's identity in a durable file under `.spindle-relays/` in the host state
+root. Each identity includes a PID and its Linux process start time. On
+launch, a matching machine ID and an older boot ID prove those processes
+are gone. Within the same boot and PID namespace, both processes must be
+absent, dead, or replaced at their PIDs before recovery retires the lock.
+The registry stays outside the box's writable mounts. UUID-only locks from
+the previous relay have no identity record. For those, recovery requires a
+view of the initial PID namespace with no visible relay, matching box, or
+Kimi process. Locks with unrecognized hostnames, including the old PID 2
+locks that used the host's name, remain under Kimi's control.
+
+Kimi also uses the
 namespace hostname in its OAuth device-name header. Existing device IDs remain
 unchanged. Subscription refresh with this boundary needs a live check after
 login is restored.

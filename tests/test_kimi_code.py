@@ -351,3 +351,158 @@ while True:
     finally:
         owner_control.close()
         relay_control.close()
+
+
+def test_kimi_version_probe_blanks_env_file_hooks(tmp_path, monkeypatch):
+    import subprocess
+
+    env_file = tmp_path / "env"
+    env_file.write_text("LD_LIBRARY_PATH=/file/libraries\nBASH_ENV=/file/bash\nFILE_SETTING=kept\n")
+    monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+
+    def probe(cmd, **kwargs):
+        assert kwargs["env"]["LD_LIBRARY_PATH"] == ""
+        assert kwargs["env"]["BASH_ENV"] == ""
+        assert kwargs["env"]["FILE_SETTING"] == "kept"
+        return subprocess.CompletedProcess(cmd, 0, stdout="2.7.0\n")
+
+    monkeypatch.setattr(spindle.subprocess, "run", probe)
+    assert spindle._kimi_run_version("/test/kimi") == (0, "2.7.0")
+
+
+def test_kimi_launch_recovery_clears_previous_boot_and_reused_pid_locks(kimi_box_files, monkeypatch):
+    import os
+    import uuid
+
+    from spindle import kimi_box
+
+    _, state, _, _ = kimi_box_files
+    registry = state / ".spindle-relays"
+    registry.mkdir()
+    locks = state / "locks/sessions"
+    locks.mkdir()
+    scope = {**kimi_box._relay_scope(), "machine": "test-machine"}
+    identity = {"pid": os.getpid(), "start": kimi_box._process_stat(os.getpid())[1]}
+
+    def write_lock(name, record):
+        hostname = f"spindle-kimi-v1-{uuid.uuid4().hex}"
+        (registry / f"{hostname}.json").write_text(json.dumps(record))
+        lock = locks / name
+        lock.write_text(json.dumps({"hostname": hostname, "pid": 1}))
+        return lock
+
+    active = {**scope, "relay": identity, "box": identity}
+    after_reboot = write_lock("previous-boot.lock", {**active, "boot": str(uuid.uuid4())})
+    reused = {**identity, "start": str(int(identity["start"]) + 1)}
+    reused_pid = write_lock("reused-pid.lock", {**active, "relay": reused, "box": reused})
+    live_relay = write_lock("live-relay.lock", {**active, "box": reused})
+    live_box = write_lock("draining-box.lock", {**active, "relay": reused})
+    other_namespace = write_lock("other-namespace.lock", {**active, "pid_namespace": "pid:[different]"})
+    other_machine = write_lock("other-machine.lock", {**active, "machine": "other-machine", "boot": str(uuid.uuid4())})
+
+    host = locks / "interactive.lock"
+    host.write_text(json.dumps({"hostname": "host", "pid": 1}))
+    legacy = locks / "legacy.lock"
+    legacy.write_text(json.dumps({"hostname": "spindle-kimi-" + uuid.uuid4().hex, "pid": 1}))
+    monkeypatch.setattr(kimi_box, "_legacy_sweep_allowed", lambda: False)
+
+    preserved = {
+        lock: lock.read_bytes() for lock in (live_relay, live_box, other_namespace, other_machine, host, legacy)
+    }
+    kimi_box._recover_stale_locks(state, registry, scope)
+    assert after_reboot.read_bytes() == b""
+    assert reused_pid.read_bytes() == b""
+    assert len(list(registry.iterdir())) == 4
+    assert {lock: lock.read_bytes() for lock in preserved} == preserved
+
+    monkeypatch.setattr(kimi_box, "_legacy_sweep_allowed", lambda: True)
+    kimi_box._recover_stale_locks(state, registry, scope)
+    assert legacy.read_bytes() == b""
+    assert host.read_bytes() == preserved[host]
+
+
+@pytest.mark.ns_required
+def test_kimi_next_launch_recovers_sigkilled_relay_and_keeps_concurrent_lock(kimi_box_files):
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import time
+    from contextlib import ExitStack
+
+    from spindle import kimi_box
+
+    work, state, overrides, paths = kimi_box_files
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        pytest.skip("bubblewrap is not installed")
+    locks = state / "locks/sessions"
+    locks.mkdir()
+    host = locks / "interactive.lock"
+    host.write_text(json.dumps({"hostname": "interactive-host", "pid": 1}))
+    host_content = host.read_bytes()
+
+    payload = """
+import json, os, socket, sys, time
+from pathlib import Path
+lock = Path(sys.argv[1])
+temp = lock.with_suffix('.tmp')
+temp.write_text(json.dumps({'hostname': socket.gethostname(), 'pid': os.getpid()}))
+temp.rename(lock)
+while True:
+    time.sleep(0.05)
+"""
+    env = {**os.environ, **overrides}
+    env.pop("SPINDLE_PROVIDER_CONTROL_FD", None)
+
+    def until(predicate):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.025)
+        pytest.fail("Kimi relay did not reach expected state")
+
+    with ExitStack() as stack:
+
+        def launch(label):
+            lock = locks / f"{label}.lock"
+            cmd = spindle._kimi_bwrap_wrap(
+                [sys.executable, "-I", "-c", payload, str(lock)],
+                str(work),
+                paths,
+                overrides,
+                bwrap_bin=bwrap,
+                state_dir=state,
+            )
+            process = stack.enter_context(subprocess.Popen(cmd, env=env, start_new_session=True))
+
+            def stop():
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=6)
+
+            stack.callback(stop)
+            until(lambda: lock.exists() or process.poll() is not None)
+            assert process.poll() is None
+            assert json.loads(lock.read_text())["pid"] == 1
+            return process, lock
+
+        dead, stale_lock = launch("stale")
+        live, live_lock = launch("concurrent")
+        live_content = live_lock.read_bytes()
+        stale_hostname = json.loads(stale_lock.read_text())["hostname"]
+        registry = state / ".spindle-relays"
+        stale_record = registry / f"{stale_hostname}.json"
+        record = json.loads(stale_record.read_text())
+        dead.kill()
+        dead.wait(timeout=6)
+        until(lambda: kimi_box._relay_is_gone(record, kimi_box._relay_scope()))
+        assert stale_lock.stat().st_size > 0
+
+        launch("recovery")
+        assert stale_lock.read_bytes() == b""
+        assert not stale_record.exists()
+        assert live.poll() is None
+        assert live_lock.read_bytes() == live_content
+        assert host.read_bytes() == host_content
