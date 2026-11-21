@@ -26,7 +26,7 @@ Spindle abstracts the underlying AI agent implementation through a "harness" lay
 │  └──────────┘  └──────────────┘  └──────────────┘  └──────────────┘        │
 │       ▼                ▼                ▼                ▼                   │
 │  ┌──────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐        │
-│  │claude CLI│  │  codex CLI   │  │  gemini CLI  │  │  kimi-cli    │        │
+│  │claude CLI│  │  codex CLI   │  │  gemini CLI  │  │  kimi        │        │
 │  └──────────┘  └──────────────┘  └──────────────┘  └──────────────┘        │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -113,57 +113,32 @@ For native video, use `spin("Describe @clip.mp4", harness="gemini", model="video
 Gemini CLI 0.39.1 attaches the video bytes; Spindle does not extract frames.
 See [video setup, trust, and limits](GEMINI_VIDEO.md).
 
-### Kimi CLI
+### Kimi Code CLI 2.x
 
-**CLI:** `kimi-cli` (Moonshot AI's Kimi Code CLI)
-**Models:** Kimi K3.1 Pro/Pro Highspeed, K3, K2.7 Code, K2.6
-**Strengths:** Reasoning, multimodal support
+**CLI:** `~/.kimi-code/bin/kimi`, falling back to `kimi` on PATH. The old `kimi-cli` 1.x binary is no longer selected.
+**Provider:** `managed:kimi-code` at `https://api.kimi.ai/coding/v1`, using Kimi Pro login in `~/.kimi-code` (or `KIMI_CODE_HOME`).
 
-The Kimi harness uses Moonshot AI's Kimi Code CLI in headless mode. Full agent with tool use, file access, and multi-step reasoning. Auth via Kimi/Moonshot API credentials configured in `~/.kimi/config.toml`.
+The harness runs `kimi -p PROMPT --output-format stream-json -m MODEL` with the requested working directory as process cwd. Prompt mode automatically permits tools, **including a shell**, subject to configured deny rules. Mill must not treat this harness as unable to execute shell commands. No `--print`, `--yolo`, `--auto`, `--thinking`, or `-w` flag is passed. Model capabilities control thinking. Spindle prepends `system_prompt` to the user prompt; it does not override the CLI's system message or mutate global configuration.
 
-Headless Kimi auto-approves tool calls and has no classifier-vetted or genuinely
-"careful" mode. Spindle does not claim otherwise: every Kimi process except
-`full` without shard intent runs inside Spindle's own bwrap filesystem boundary.
-The default write set is the requested working directory plus Kimi's state
-directory; the rest of the host is read-only, `/tmp` is private, and `/run` is
-replaced so filesystem-path Docker, D-Bus, SSH-agent, and similar runtime sockets
-are not reachable. Resolver data needed for outbound API access is restored as a
-read-only file. Host process, IPC, UTS, and terminal-session state are isolated.
-The network namespace remains shared so Kimi can reach its model API; localhost
-services and abstract-namespace Unix sockets such as X11 or D-Bus therefore
-remain reachable. Kimi refuses to start if its work directory is read-only, so
-`readonly`, `manual`, `careful`, and `research` do not narrow its powers inside
-that box. A shard substitutes its worktree, but external Git metadata stays
-read-only: Kimi edits the shard and leaves its changes uncommitted. The caller
-inspects and commits them inside the worktree, then calls `shard_merge`.
-Research adds its explicit file/directory target. Shard intent always stays
-contained; `full` without a shard is the explicit uncontained escape hatch.
-Bubblewrap is therefore required for normal Kimi use.
-
-**Usage:**
-```python
-spin(prompt="Analyze this bug and suggest a fix", harness="kimi", working_dir="/path/to/project")
-```
+The stored result is the last assistant answer, excluding tool-call preambles, tool output, thinking, and resume hints. Exit failures and missing answers become spool errors. Spindle captures `session.resume_hint.session_id`, then uses `--session ID` for `respin`; 1.x sessions are refused with a fresh-spin instruction. Timeout and drop retain Spindle's owner/process cleanup.
 
 **Model aliases:**
-- `"k3"` → `moonshot-ai/kimi-k3` with required thinking mode
-- `"k3.1"` / `"k3.1-pro"` / `"thinking"` → `moonshot-ai/kimi-k3.1-pro` with required thinking mode
-- `"highspeed"` / `"k3.1-pro-highspeed"` → `moonshot-ai/kimi-k3.1-pro-highspeed` with required thinking mode
-- `"k2.6"` → `moonshot-ai/kimi-k2.6`
-- `"k2.7-code"` / `"k2.7"` / `"code"` → `moonshot-ai/kimi-k2.7-code` with required thinking mode; `"k2.7-code-highspeed"` → the K2.7 highspeed variant
-- `"latest"` → `moonshot-ai/kimi-k3.1-pro` with required thinking mode (latest stable)
-- No model specified → `moonshot-ai/kimi-k3.1-pro` with required thinking mode (default)
-- Any other string passes through to the CLI as-is
 
-The standalone `kimi-k2-thinking` / `kimi-k2-thinking-turbo` / `kimi-k2-turbo-preview` models the managed provider used to ship are gone. Thinking is now a model capability enabled with kimi-cli's `--thinking` flag. Spindle enables it automatically for always-thinking K3.1 Pro/Pro Highspeed, K3 and K2.7 Code models, regardless of whether they are selected by alias or full model name.
+- Default / `latest` / `thinking` / `k3.1` / `k3.1-pro`: `kimi-code/k3.1-pro`.
+- `code`: `kimi-code/kimi-for-coding` (K2.8 Preview). Standard K2.7 Code is absent from the subscription.
+- `k3`: `kimi-code/k3`.
+- `k3-256k`: `kimi-code/k3-256k`.
+- `highspeed` / `k3.1-pro-highspeed`: `kimi-code/k3.1-pro-highspeed`.
+- `k2.7-code-highspeed`: `kimi-code/kimi-for-coding-highspeed` (K2.7 Code Highspeed at verification time). The server can re-point this unversioned ID.
+- `k2.6`, `k2.7`, `k2.7-code`: unavailable on this subscription; fail before launch, without substitution.
 
-Every alias target must be registered under `[models.…]` in `~/.kimi/config.toml`. A model that isn't registered makes kimi-cli silently fall back to an empty LLM and emit only `LLM not set`; spindle validates the resolved model up front and returns a clear error (with the list of available models) instead. Upgrade kimi-cli and use interactive `/model` to refresh managed models if a newer one is missing.
+Full `kimi-code/` IDs must belong to the six verified catalog IDs and be registered with their matching model IDs and `managed:kimi-code` provider in Code's config. Missing, malformed, mismatched, and unknown registrations fail before slot reservation. Old `moonshot-ai/` IDs are refused so this harness cannot silently use the prepaid account. See [migration evidence](KIMI_CODE_2.md).
 
-**Important:** Kimi requires `working_dir` to be specified. Session continuity uses explicit UUID session IDs generated upfront. Auth via `kimi-cli login` or direct API key configuration in `~/.kimi/config.toml`.
+Every launch except `full` without shard intent retains Spindle's bwrap boundary described below. Shared permission names do not narrow tool powers inside that boundary; `readonly` is a compatibility label, not an enforced read-only mode. Bubblewrap is required for contained launches.
 
 Catalog checked 2026-11-19. Gemini Hydrogen remains a default candidate;
-`pro`, `3-pro`, and `3.1-pro` stay explicitly on 3.1 Pro Preview. K2.6/K2.7
-remain selectable for eligible accounts, with no confirmed retirement.
+`pro`, `3-pro`, and `3.1-pro` stay explicitly on 3.1 Pro Preview. The Kimi
+subscription catalog supersedes the earlier prepaid-account aliases.
 Profile discovery includes each profile's `model_aliases` as `models`; profiles
 without aliases advertise an empty object. This does not modify lodged profiles.
 See [refresh evidence, retained pins, and open decisions](MODEL_REFRESH_2026_11_19.md).
@@ -300,8 +275,8 @@ All harnesses support session continuity through `respin()`:
 - Session IDs extracted from JSON output
 
 **Kimi:**
-- Uses `kimi-cli --session <session_id>` with explicit UUID
-- Session IDs generated upfront and stored in spool metadata
+- Uses `kimi --session <session_id>`
+- Session IDs captured from `session.resume_hint` and stored in spool metadata
 
 ## Choosing the Right Harness
 
@@ -441,17 +416,23 @@ passed is stored on the spool record as `sandbox` (alongside the requested `perm
 
 ### Kimi Filesystem Containment
 
-Kimi's `--print` mode auto-approves its tools, so Spindle treats the harness as
-fully autonomous inside an external filesystem box:
+Kimi Code's `-p` mode auto-approves its tools, so Spindle treats the harness as
+fully autonomous inside an external filesystem box. The six writable host
+data paths under `KIMI_CODE_HOME` are `sessions/`, `locks/`, `credentials/`,
+`oauth/`, `logs/`, and `session_index.jsonl`. The CLI's binary, config, hooks,
+plugins, and MCP declarations stay read-only. Projects and caches that the CLI
+needs to rewrite live in private storage.
 
-- default/shared `careful` input: working directory and Kimi state writable
-- `readonly` / `manual`: same box; kimi-cli will not run with a read-only work directory
+- default/shared `careful` input: working directory plus the six Kimi data paths
+- `readonly` / `manual`: same box; these labels do not restrict tools in prompt mode
 - `research`: same box plus the explicit file/directory output target
-- `shard` / `careful+shard`: shard worktree and Kimi state writable; external
+- `shard` / `careful+shard`: shard worktree plus the six Kimi data paths; external
   Git metadata remains read-only, so changes are left for the caller to inspect,
   commit inside the worktree, and then merge with `shard_merge`
 - `full` without shard intent: no bwrap and no filesystem containment
 - `full` with shard intent: shard box; shard intent always wins
+- `research+shard`: shard box plus the explicit research output target
+- `auto` / `auto+shard`: rejected as Claude-only Spindle profile names; distinct from Kimi's internal auto mode
 
 `spool_retry` is a fresh rerun. A Kimi shard retry creates a fresh contained
 worktree; the original failed worktree remains available for inspection or
@@ -460,12 +441,13 @@ recovery.
 The shared `careful` string remains an API compatibility input. It is not a
 claim about Kimi's behavior. Each spool records the actual boundary, execution
 directory, and writable paths. `respin` recomputes the narrow write set and
-refuses if a recorded path has been substituted or would widen.
+refuses if a recorded path has been substituted or would widen. Spindle relays
+termination to the contained CLI so it can release its session lock.
 
 Writable paths may be located beneath `/tmp`, but cannot equal or replace the
 sandbox's reserved mounts (`/`, `/tmp`, `/dev`, `/proc`, `/run`, or `/sys`).
 For example, use `dir:/tmp/report-output`, not `file:/tmp/report.md`. With shard intent,
-`KIMI_SHARE_DIR` must be absolute so the same state path is preflighted before
+`KIMI_CODE_HOME` must be absolute so the same state path is preflighted before
 the worktree is created and used after launch.
 
 Contained launches neutralize dynamic-loader and shell-startup hooks before the
@@ -594,13 +576,13 @@ Use `spools()` to check status or `spin_drop(spool_id)` to cancel running work.
 
 ### Harness Not Found
 
-**Error:** `"codex: command not found"` or `"gemini: command not found"` or `"kimi-cli: command not found"`
+**Error:** `"codex: command not found"` or `"gemini: command not found"` or `"kimi: command not found"`
 
 **Solution:** Install the CLI:
 ```bash
 npm i -g @openai/codex       # For Codex
 npm i -g @google/gemini-cli  # For Gemini
-pip install kimi-cli         # For Kimi
+# For Kimi Code 2.x: follow https://moonshotai.github.io/kimi-code/
 ```
 
 ### Authentication Issues
@@ -626,9 +608,9 @@ gemini            # Run interactively, select "Login with Google"
 
 **Kimi:**
 ```bash
-kimi-cli --version  # Verify installation
-kimi-cli login      # Authenticate
-# Or configure API key in ~/.kimi/config.toml
+~/.kimi-code/bin/kimi --version  # Verify installation
+~/.kimi-code/bin/kimi login      # Authenticate
+# Subscription configuration: ~/.kimi-code/config.toml
 ```
 
 ### Sandbox Errors (Codex)
@@ -702,7 +684,7 @@ If `respin()` fails:
    conversation
 4. **Codex:** Session ID must be valid from previous `codex exec --json` output
 5. **Gemini:** Uses `gemini --resume <session_id>`
-6. **Kimi:** Uses explicit UUID session ID from spool metadata
+6. **Kimi:** Uses the CLI-returned session ID from spool metadata
 
 ## Future Enhancements
 

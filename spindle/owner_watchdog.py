@@ -9,6 +9,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from .kimi_box import CONTAINMENT_GRACE as KIMI_RELAY_GRACE
+from .kimi_box import is_relay_command as is_kimi_relay_command
 from .namespace_owner import (
     _atomic_json_write,
     _cleanup_locked_fd,
@@ -372,6 +374,17 @@ def main(argv=None) -> int:
     classification = _classify_owner_termination(
         status, exception_reported=exception_reported, authority_lost=authority_lost
     )
+    if classification in {"crashed", "authority_lost"} and "--" in raw:
+        command = raw[raw.index("--") + 1 :]
+        if is_kimi_relay_command(command):
+            # The owner socket is closed by now. Give the trusted relay time to
+            # forward TERM and reap its box before hard-killing adopted children.
+            deadline = time.monotonic() + KIMI_RELAY_GRACE
+            while time.monotonic() < deadline:
+                _drain_reapable()
+                if not _direct_children():
+                    break
+                time.sleep(0.02)
     if classification == "authority_lost":
         # The owner has already proven it holds no authority to act on this
         # store.  Take one bounded custody pass over whatever it leaves

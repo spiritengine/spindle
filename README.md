@@ -38,7 +38,7 @@ MCP server for multi-harness AI agent delegation. Hand a task to an agent (Claud
   - [Claude CLI](https://docs.anthropic.com/en/docs/claude-code) (`claude`) — the default harness
   - [Codex CLI](https://developers.openai.com/codex/cli/) (`codex`)
   - [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`)
-  - [Kimi CLI](https://github.com/MoonshotAI/kimi-cli) (`kimi-cli`)
+  - [Kimi Code CLI 2.x](https://moonshotai.github.io/kimi-code/) (`~/.kimi-code/bin/kimi` or `kimi` on PATH)
 - Git (for shard/worktree functionality)
 - `bwrap` (bubblewrap), on Linux, for filesystem-contained shards and every
   non-`full` Kimi launch. Bubblewrap does not exist on macOS: shards there are
@@ -578,25 +578,15 @@ Spindle supports multiple AI agent harnesses, allowing you to choose the best to
 - Native video: put `@clip.mp4` in the prompt and set `working_dir` to its directory. Verified with Gemini CLI 0.39.1; local files are limited to 20 MiB. See [video setup and limits](docs/GEMINI_VIDEO.md).
 - Use `harness="gemini"`
 
-**Kimi CLI** - Moonshot AI's Kimi models via `kimi-cli`
-- Thinking mode for complex reasoning
-- Models: `"k3.1"`/`"k3.1-pro"`/`"latest"`/`"thinking"` (K3.1 Pro, always thinking; default), `"highspeed"`/`"k3.1-pro-highspeed"` (K3.1 Pro Highspeed, always thinking), `"k3"`, `"k2.7-code"`, `"k2.6"`, or any full model name
-- Kimi headless mode auto-approves its tool calls; it has no classifier-vetted
-  or genuinely "careful" mode. Spindle therefore wraps every Kimi process
-  except `full` without shard intent in its own bwrap filesystem boundary. The
-  default makes only the requested working directory and Kimi's state directory
-  writable, with private `/tmp` and filesystem-path runtime sockets hidden behind
-  a private `/run`; host processes and IPC are in separate namespaces. The
-  network namespace remains shared, so localhost services and abstract Unix
-  sockets remain reachable. Shards substitute their worktree, and research adds
-  its explicit output target. External Git metadata stays read-only, so Kimi leaves shard changes
-  uncommitted. The caller inspects and commits them in the worktree, then calls
-  `shard_merge`. Kimi refuses to
-  start with a read-only work directory, so shared names such as `readonly` and
-  `careful` do not narrow its powers inside that box. Shard intent always stays
-  contained; `full` without a shard explicitly runs uncontained. Shard launches
-  require an absolute `KIMI_SHARE_DIR` when that override is used.
-- Use `harness="kimi"`
+**Kimi Code CLI 2.x** — Kimi Pro subscription via `managed:kimi-code`
+- The default, `latest`, `thinking`, `k3.1`, and `k3.1-pro` select `kimi-code/k3.1-pro` (K3.1 Pro). `code` selects K2.8 Preview because the subscription lacks standard K2.7 Code.
+- Also: `k3`, `k3-256k`, `highspeed` / `k3.1-pro-highspeed`, and `k2.7-code-highspeed` (an unversioned provider ID). `k2.6`, `k2.7`, and `k2.7-code` fail explicitly; they are not aliases for a different model.
+- Uses `kimi -p ... --output-format stream-json`. The stored result contains the answer only; failures are errors. `respin` continues the session ID returned by Kimi. Legacy 1.x sessions require a fresh spin.
+- Prompt mode automatically permits shell commands and file operations, subject to configured deny rules. **This is a shell-capable agent**, including when called by Mill. `system_prompt` is prepended as user instructions, not installed as a privileged system message.
+- Default, `careful`, `readonly`, and `manual` allow writes to the working directory and six Kimi data paths: `sessions/`, `locks/`, `credentials/`, `oauth/`, `logs/`, and `session_index.jsonl`. Kimi's installed binary and user-level config, hooks, plugins, and MCP declarations stay read-only. The workspace catalog and disposable cache use private storage.
+- `research` adds a file or directory output target. `shard`, `careful+shard`, and `full` with shard intent substitute the shard worktree and leave external Git metadata read-only. `research+shard` adds its file or directory target to that boundary. Contained launches use private `/tmp`, `/run`, PID, IPC, and UTS namespaces with a shared network. `full` without a shard runs outside bwrap.
+- State defaults to `~/.kimi-code`; override with `KIMI_CODE_HOME` (absolute with shards). `working_dir` is required and becomes process cwd. Bubblewrap is required for contained launches.
+- Use `harness="kimi"`. See [migration and live evidence](docs/KIMI_CODE_2.md) for aliases, permissions, and verification.
 
 Model catalog checked 2026-11-19. Claude rolling aliases and its `sonnet`
 default remain delegated to the CLI; direct Anthropic currently resolves Fable
@@ -661,8 +651,8 @@ result = unspool(spool_id)  # Auto-detects harness
 - Google account login (`gemini` → "Login with Google") or `GEMINI_API_KEY` env var
 
 **Kimi CLI:**
-- [Kimi CLI](https://github.com/MoonshotAI/kimi-cli) installed (`pip install kimi-cli`)
-- Auth via `kimi-cli login` or API key in `~/.kimi/config.toml`
+- [Kimi Code CLI 2.x](https://moonshotai.github.io/kimi-code/) installed
+- Auth via `~/.kimi-code/bin/kimi login`; subscription models in `~/.kimi-code/config.toml`
 - Bubblewrap (`bwrap`) installed for normal use; only `permission="full"` opts
   out of Spindle's external filesystem containment
 
@@ -717,15 +707,41 @@ All fields are optional except that the file must parse as a JSON object:
 
 ### Secret resolution
 
-Every string value is resolved fresh at spawn time (so rotated secrets take
-effect on respin):
+`base_url`, `api_key`, `config_dir`, each `env` value, and each `extra_args`
+element are resolved fresh at spawn time (so rotated secrets take effect on
+respin):
 
-1. `${ENV_VAR}` is expanded from the environment; an unset var is left literal
-   and a warning is logged.
-2. A value containing `op://` is resolved via `strongbox inject` (if `strongbox`
+1. Spindle reads the optional `$SPINDLE_HOME/env` (default `~/.spindle/env`)
+   using the format below. File values override variables inherited by the
+   Spindle process, matching the historical systemd service. An explicit
+   per-spin `env` assignment overrides
+   the same final child variable after profile resolution; it is persisted in
+   the spool record, so it is not a `${VAR}` template source for profile secrets.
+2. `${ENV_VAR}` is expanded from that combined environment. If a referenced
+   variable is unset, launch fails before a spool is created and names the
+   profile, variable, and env-file path.
+3. A value containing `op://` is resolved via `strongbox inject` (if `strongbox`
    is on PATH) or `op inject` (if `op` is on PATH); if neither exists it's left
    literal. This keeps 1Password/strongbox an optional convenience — the
    `${ENV}` path needs no external tool.
+
+The same env file is added only to the in-memory child-process environment for
+all built-in harnesses, including Gemini's `GEMINI_API_KEY`, and on respin. Its
+values are not written to spool records or emitted by Spindle.
+
+The env file accepts UTF-8 `NAME=value` assignments, one per line (LF or CRLF).
+Blank lines and whole-line comments starting with `#` or `;` are ignored.
+Names use ASCII letters, digits, and underscores, with no leading digit.
+Spaces, tabs, and carriage returns around names and values are trimmed unless
+quoted or escaped. Unquoted values keep interior quotes and spaces literally,
+and a backslash escapes the next character. A value starting with a quote
+must be enclosed in a single matching pair. Single quotes preserve backslashes
+literally. Double quotes unescape only backslash, double quote, dollar sign,
+and backtick. Values are never expanded or executed. The last valid assignment
+for a name wins. Spindle skips multiline quotes, backslash continuations,
+adjacent quoted pieces, and invalid lines, including invalid UTF-8, NUL, and
+byte order marks. Warnings identify the file and line number once per file
+version.
 
 See [examples/profiles/anthropic-compatible/](examples/profiles/anthropic-compatible/)
 for a worked example and the full schema reference.
@@ -758,7 +774,7 @@ abandonment.
 - `harness` (optional): "claude-code" (default), "codex", "gemini", "kimi", or a lodged profile name (see [Profiles](#profiles))
 - `working_dir` (required): Project directory for every harness
 - `permission` (optional): "readonly" (alias "manual"), "careful" (default, = auto), "full", "shard", "careful+shard", "research", "research+shard", "auto", "auto+shard" (readonly/manual cannot be combined with shard intent; `auto` variants are Claude-only; other names map to harness-specific enforcement, and Kimi accepts them for compatibility but has no "careful" approval mode)
-- `model` (optional): Model to use ("sonnet", "opus", "fable", "haiku" rolling aliases or pinned "fable-5.2", "opus-5.5", "sonnet-5.5", "haiku-5.5" for Claude; "astra", "sol", "terra", "luna", "reserve" for Codex; "carbon", "neon", "hydrogen", "argon", "flash", "pro", "video" for Gemini; "k3.1", "highspeed", "k3", "latest", "thinking", "k2.7-code", "k2.6" for Kimi)
+- `model` (optional): Model to use ("sonnet", "opus", "fable", "haiku" rolling aliases or pinned "fable-5.2", "opus-5.5", "sonnet-5.5", "haiku-5.5" for Claude; "astra", "sol", "terra", "luna", "reserve" for Codex; "carbon", "neon", "hydrogen", "argon", "flash", "pro", "video" for Gemini; "k3.1" (K3.1 Pro default), "latest", "thinking", "code" (K2.8 Preview), "highspeed", "k3", "k3-256k", "k2.7-code-highspeed" for Kimi Code 2.x)
 - `timeout` (optional): Auto-kill after N seconds
 - `wait` (default True): Block for the result; False returns an ID immediately
 - `wait_timeout` (optional): Stop waiting after N seconds without killing the spool; omitted or `0` means no deadline
@@ -933,6 +949,9 @@ Environment variables:
 | `SPINDLE_SPOOL_RETENTION_HOURS` | unset (keep everything) | Optional limit: hours after creation before a finished spool's record and captures are deleted. Spools still running, holding a preserved shard, or owing cleanup are kept regardless. Looking up a missing spool names the limit, or says none is set |
 
 Storage location: `~/.spindle/spools/`, or `$SPINDLE_HOME/spools/` when set.
+The optional `$SPINDLE_HOME/env` file supplies child-process environment
+variables to CLI, stdio MCP, and HTTP MCP launches with the precedence described
+under [Secret resolution](#secret-resolution).
 The spool store must be on a persistent local filesystem. Network and
 distributed filesystems (such as NFS, SMB/CIFS, and CephFS), network-backed
 FUSE or object-storage mounts, VM shared folders, container writable overlay
@@ -952,7 +971,7 @@ filesystem semantics above.
 1. **spin()** reserves a spool record in `~/.spindle/spools/` and starts a
    detached per-spool owner process (`spindle_owner.py`) under a watchdog that
    contains the spool's processes if the owner crashes
-2. The owner runs the harness CLI (claude, codex, gemini, or kimi-cli) with the
+2. The owner runs the harness CLI (claude, codex, gemini, or kimi) with the
    prompt, writes its output beside the record, stops it at its timeout, and
    records how it ended. Claude runs under a stream driver
    (`spindle_claude_driver.py`) that keeps the session open while background

@@ -21,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
+from .kimi_box import CONTAINMENT_GRACE as KIMI_RELAY_GRACE
+from .kimi_box import is_relay_command as is_kimi_relay_command
 from .namespace_owner import (
     MalformedControlReceipt,
     ProcessIdentity,
@@ -562,7 +564,12 @@ class LogicalOwner:
         """Take over containment, publish proof, and leave no live descendants."""
         returncode = None
         if self.provider is not None:
-            if not self._signal_provider_group(signal.SIGKILL):
+            stopped = False
+            if is_kimi_relay_command(getattr(self.args, "command", [])):
+                if not self._signal_provider_group(signal.SIGTERM):
+                    return False
+                stopped = self._wait_provider(KIMI_RELAY_GRACE)
+            if not stopped and not self._signal_provider_group(signal.SIGKILL):
                 return False
             returncode = self._finish_provider()
             if returncode is None:

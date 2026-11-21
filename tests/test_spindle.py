@@ -2148,7 +2148,7 @@ class TestKimiResultExtraction:
             transcript = _get_transcript_path(spool_id).read_text()
             assert "FILEDUMP" in transcript
 
-    def test_finalize_falls_back_to_raw_when_no_assistant_text(self, tmp_path):
+    def test_finalize_errors_when_no_assistant_text(self, tmp_path):
         stream = "\n".join(
             json.dumps(e)
             for e in [
@@ -2172,8 +2172,9 @@ class TestKimiResultExtraction:
             _get_output_path(spool_id).write_text(stream)
             assert _check_and_finalize_spool(spool_id) is True
             spool = _read_spool(spool_id)
-            assert spool["status"] == "complete"
-            assert spool["result"] == stream  # last-resort fallback
+            assert spool["status"] == "error"
+            assert spool["result"] is None
+            assert "without an assistant answer" in spool["error"]
 
 
 class TestStoreIsolation:
@@ -2418,6 +2419,86 @@ class TestExitCodeCapture:
 
         assert guard not in spindle._process_env()
         assert guard not in spindle._process_env({guard: "1"})
+
+
+class TestSpindleEnvironmentFile:
+    """One launch environment serves CLI, MCP and every built-in harness."""
+
+    def test_file_overrides_process_and_explicit_launch_env_wins(self, tmp_path, monkeypatch):
+        env_file = tmp_path / "env"
+        env_file.write_text(
+            "# secrets stay data, not shell\n"
+            "SHARED=from-file\n"
+            'QUOTED="two words"\n'
+            "LITERAL='$NOT_EXPANDED'\n"
+            "DUPLICATE=first\n"
+            "DUPLICATE=second\n"
+        )
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+        monkeypatch.setenv("SHARED", "from-process")
+
+        loaded = spindle._process_env({"EXPLICIT": "yes"})
+        assert loaded["SHARED"] == "from-file"
+        assert loaded["EXPLICIT"] == "yes"
+        assert loaded["QUOTED"] == "two words"
+        assert loaded["LITERAL"] == "$NOT_EXPANDED"
+        assert loaded["DUPLICATE"] == "second"
+        assert spindle._process_env({"SHARED": "from-call"})["SHARED"] == "from-call"
+
+    def test_invalid_lines_never_log_values(self, tmp_path, monkeypatch, caplog):
+        sentinel = "SENTINEL-ENV-VALUE-MUST-NOT-LOG"
+        env_file = tmp_path / "env"
+        env_file.write_text(f"NOT AN ASSIGNMENT {sentinel}\nBROKEN='unterminated {sentinel}\n")
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+
+        with caplog.at_level(logging.WARNING, logger="spindle"):
+            assert "BROKEN" not in spindle._process_env()
+        assert sentinel not in caplog.text
+        assert str(env_file) in caplog.text
+
+    def test_missing_file_is_optional(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", tmp_path / "missing")
+        assert spindle._load_spindle_env_file() == {}
+
+    def test_keeps_interior_quotes_and_skips_unsupported_assignments(self, tmp_path, caplog):
+        env_file = tmp_path / "env"
+        env_file.write_bytes(
+            b'JSON={"a":"b"}\r\n'
+            b'INTERIOR=abc"def"\n'
+            b'ADJACENT="a" "b"\n'
+            b"CONTINUED=first\\\n"
+            b"INSIDE_CONTINUATION=second\n"
+            b"MULTILINE='first\n"
+            b"INSIDE_QUOTE=second\n"
+            b"last'\n"
+            b'ESCAPES="a\\q\\"b"\n'
+            b"TRAILING=kept\\ \n"
+        )
+
+        assert spindle._load_spindle_env_file(env_file) == {
+            "JSON": '{"a":"b"}',
+            "INTERIOR": 'abc"def"',
+            "ESCAPES": 'a\\q"b',
+            "TRAILING": "kept ",
+        }
+        assert [record.args for record in caplog.records] == [(env_file, 3), (env_file, 4), (env_file, 6)]
+
+    def test_invalid_utf8_skips_one_line_and_warns_once_per_file_version(self, tmp_path, monkeypatch, caplog):
+        env_file = tmp_path / "env"
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+        env_file.write_bytes(b"BEFORE=one\nBAD=SECRET_SENTINEL\xff\nAFTER=two\n")
+
+        for _ in range(3):
+            env = spindle._process_env()
+            assert (env["BEFORE"], env["AFTER"]) == ("one", "two")
+            assert "BAD" not in env
+        assert [record.args for record in caplog.records] == [(env_file, 2)]
+
+        env_file.write_bytes(b"BAD=SECRET_SENTINEL\xff\nAFTER=changed\n")
+        assert spindle._process_env()["AFTER"] == "changed"
+        assert [record.args for record in caplog.records] == [(env_file, 2), (env_file, 1)]
+        assert "SECRET_SENTINEL" not in caplog.text
+        assert "0xff" not in caplog.text
 
 
 class TestCancellationTermination:
@@ -4323,6 +4404,31 @@ class TestGeminiHarness:
 
         assert captured_env[0] == {"GEMINI_API_KEY": "test-key"}
 
+    def test_gemini_spin_and_respin_load_key_without_persisting_it(self, tmp_path, monkeypatch):
+        """The built-in Gemini path gets the shared file on both launches."""
+        sentinel = "SENTINEL-GEMINI-FILE-KEY"
+        env_file = tmp_path / "env"
+        env_file.write_text(f"GEMINI_API_KEY={sentinel}\n")
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        captured = []
+
+        def fake_spawn(spool_id, cmd, cwd, env=None):
+            captured.append(spindle._process_env(env))
+            return 12345
+
+        with patch("spindle.SPINDLE_DIR", tmp_path):
+            with patch("spindle._spawn_detached", side_effect=fake_spawn):
+                with patch("spindle._count_running", return_value=0):
+                    first = _gemini_spin_sync("first", str(tmp_path), None, None, None, None, None)
+                    original = _read_spool(first)
+                    original["session_id"] = "gemini-session"
+                    second = spindle._gemini_respin_sync("gemini-session", "again", original)
+
+            assert [item["GEMINI_API_KEY"] for item in captured] == [sentinel, sentinel]
+            assert sentinel not in (tmp_path / f"{first}.json").read_text()
+            assert sentinel not in (tmp_path / f"{second}.json").read_text()
+
     def test_gemini_research_requires_target(self, tmp_path):
         """Gemini research permission must reject missing research_target before spawn."""
         _spin = _detached_spin
@@ -4535,6 +4641,13 @@ def test_kimi_bwrap_wrapper_rejects_relative_explicit_binary(tmp_path):
         )
 
 
+def _kimi_state_mounts(state):
+    return [
+        str(state.resolve() / name)
+        for name in ("sessions", "locks", "credentials", "oauth", "logs", "session_index.jsonl")
+    ]
+
+
 class TestKimiHarness:
     """Test Kimi CLI harness implementation."""
 
@@ -4543,229 +4656,57 @@ class TestKimiHarness:
         """Disable model-config validation by default so command-construction tests
         don't depend on the machine's ~/.kimi/config.toml. Validation-specific tests
         re-patch _kimi_registered_models with an explicit set."""
-        fake_home = tmp_path / "default-home"
-        (fake_home / ".kimi").mkdir(parents=True)
+        fake_home = tmp_path.parent / f"{tmp_path.name}-default-home"
+        (fake_home / ".kimi-code").mkdir(parents=True)
         monkeypatch.setenv("HOME", str(fake_home))
-        with patch("spindle._kimi_registered_models", return_value=None):
+        monkeypatch.setattr(spindle, "_kimi_binary", lambda: "kimi")
+        monkeypatch.setattr(spindle, "_kimi_binary_error", lambda binary: None)
+        with patch("spindle._kimi_registered_models", return_value=set(KIMI_MODEL_ALIASES.values())):
             with patch("spindle._kimi_bwrap_binary", return_value="/usr/bin/bwrap"):
                 yield
 
-    def test_kimi_model_aliases(self):
-        """Aliases should resolve only to models the managed provider actually serves."""
-        assert KIMI_MODEL_ALIASES["thinking"] == "moonshot-ai/kimi-k3.1-pro"
-        assert KIMI_MODEL_ALIASES["k3"] == "moonshot-ai/kimi-k3"
-        assert KIMI_MODEL_ALIASES["k2.6"] == "moonshot-ai/kimi-k2.6"
-        # kimi-k2.5 left the managed catalog (2026-09-25 sweep); the alias must not
-        # resolve to a model _kimi_validate_model would refuse.
-        assert "k2.5" not in KIMI_MODEL_ALIASES
-        assert "moonshot-ai/kimi-k2.5" not in KIMI_MODEL_ALIASES.values()
-        assert KIMI_MODEL_ALIASES["latest"] == "moonshot-ai/kimi-k3.1-pro"
-        # The retired standalone thinking/turbo models must not reappear as alias targets.
-        assert "moonshot-ai/kimi-k2-thinking" not in KIMI_MODEL_ALIASES.values()
-        assert "moonshot-ai/kimi-k2-turbo-preview" not in KIMI_MODEL_ALIASES.values()
-        # Default model must be a real, registerable model (regression: was kimi-k2-thinking).
-        assert KIMI_DEFAULT_MODEL == "moonshot-ai/kimi-k3.1-pro"
-        # k2.7-code (2026-06-12): coding-specialized aliases resolve to the served model.
-        assert KIMI_MODEL_ALIASES["k2.7-code"] == "moonshot-ai/kimi-k2.7-code"
-        assert KIMI_MODEL_ALIASES["k2.7"] == "moonshot-ai/kimi-k2.7-code"
-        assert KIMI_MODEL_ALIASES["code"] == "moonshot-ai/kimi-k2.7-code"
-        assert KIMI_MODEL_ALIASES["highspeed"] == "moonshot-ai/kimi-k3.1-pro-highspeed"
+    @pytest.mark.parametrize("model,expected", [(None, KIMI_DEFAULT_MODEL), *KIMI_MODEL_ALIASES.items()])
+    def test_kimi_subscription_selection(self, tmp_path, model, expected):
+        captured = {}
 
-    def test_kimi_k2_7_code_forces_thinking_via_alias(self, tmp_path):
-        """k2.7-code is thinking-only; selecting it by alias must add --thinking."""
-        captured_cmd = []
-
-        def fake_spawn(spool_id, cmd, cwd, env=None):
-            captured_cmd.extend(cmd)
+        def spawn(spool_id, cmd, cwd, env=None):
+            captured.update(cmd=cmd, cwd=cwd)
             return 12345
 
-        with patch("spindle.SPINDLE_DIR", tmp_path):
-            with patch("spindle._spawn_detached", side_effect=fake_spawn):
-                with patch("spindle._count_running", return_value=0):
-                    _kimi_spin_sync(
-                        prompt="Test",
-                        working_dir=str(tmp_path),
-                        model="k2.7-code",
-                        system_prompt=None,
-                        timeout=None,
-                        tags=None,
-                        env=None,
-                    )
-
-        assert "moonshot-ai/kimi-k2.7-code" in captured_cmd
-        assert "--thinking" in captured_cmd
-
-    def test_kimi_k2_7_code_forces_thinking_via_full_model(self, tmp_path):
-        """k2.7-code reached by full model name (not an alias) must still force
-        --thinking — the endpoint rejects requests with thinking disabled."""
-        captured_cmd = []
-
-        def fake_spawn(spool_id, cmd, cwd, env=None):
-            captured_cmd.extend(cmd)
-            return 12345
-
-        with patch("spindle.SPINDLE_DIR", tmp_path):
-            with patch("spindle._spawn_detached", side_effect=fake_spawn):
-                with patch("spindle._count_running", return_value=0):
-                    _kimi_spin_sync(
-                        prompt="Test",
-                        working_dir=str(tmp_path),
-                        model="moonshot-ai/kimi-k2.7-code-highspeed",
-                        system_prompt=None,
-                        timeout=None,
-                        tags=None,
-                        env=None,
-                    )
-
-        assert "moonshot-ai/kimi-k2.7-code-highspeed" in captured_cmd
-        assert "--thinking" in captured_cmd
-
-    def test_kimi_spin_resolves_alias(self, tmp_path):
-        """The 'thinking' alias resolves to K3.1 Pro and enables thinking mode."""
-        captured_cmd = []
-
-        def fake_spawn(spool_id, cmd, cwd, env=None):
-            captured_cmd.extend(cmd)
-            return 12345
-
-        with patch("spindle.SPINDLE_DIR", tmp_path):
-            with patch("spindle._spawn_detached", side_effect=fake_spawn):
-                with patch("spindle._count_running", return_value=0):
-                    _kimi_spin_sync(
-                        prompt="Test",
-                        working_dir=str(tmp_path),
-                        model="thinking",
-                        system_prompt=None,
-                        timeout=None,
-                        tags=None,
-                        env=None,
-                    )
-
-        assert "moonshot-ai/kimi-k3.1-pro" in captured_cmd
-        assert "--thinking" in captured_cmd
-
-    def test_kimi_spin_full_model_no_thinking_flag(self, tmp_path):
-        """A full model name (not the 'thinking' alias) must not force thinking mode."""
-        captured_cmd = []
-
-        def fake_spawn(spool_id, cmd, cwd, env=None):
-            captured_cmd.extend(cmd)
-            return 12345
-
-        with patch("spindle.SPINDLE_DIR", tmp_path):
-            with patch("spindle._spawn_detached", side_effect=fake_spawn):
-                with patch("spindle._count_running", return_value=0):
-                    _kimi_spin_sync(
-                        prompt="Test",
-                        working_dir=str(tmp_path),
-                        model="moonshot-ai/kimi-k2.6",
-                        system_prompt=None,
-                        timeout=None,
-                        tags=None,
-                        env=None,
-                    )
-
-        assert "moonshot-ai/kimi-k2.6" in captured_cmd
-        assert "--thinking" not in captured_cmd
+        with patch("spindle._spawn_detached", side_effect=spawn):
+            spool_id = _kimi_spin_sync("Test", str(tmp_path), model, None, None, None, None)
+        assert captured["cmd"][captured["cmd"].index("-m") + 1] == expected
+        assert not {"--print", "--yolo", "--auto", "--thinking", "-w", "--session"} & set(captured["cmd"])
+        spool = _read_spool(spool_id)
+        assert spool["model"] == expected
+        assert spool["kimi_protocol"] == "code-2"
+        assert spool["session_id"] is None
 
     @pytest.mark.parametrize(
-        "model,expected",
-        [
-            (None, "moonshot-ai/kimi-k3.1-pro"),
-            *[
-                (alias, "moonshot-ai/kimi-k3.1-pro")
-                for alias in ("latest", "thinking", "k3.1", "k3.1-pro", "moonshot-ai/kimi-k3.1-pro")
-            ],
-            *[
-                (alias, "moonshot-ai/kimi-k3.1-pro-highspeed")
-                for alias in ("highspeed", "k3.1-pro-highspeed", "moonshot-ai/kimi-k3.1-pro-highspeed")
-            ],
-            *[(alias, "moonshot-ai/kimi-k3") for alias in ("k3", "moonshot-ai/kimi-k3")],
-            *[(alias, "moonshot-ai/kimi-k2.7-code") for alias in ("k2.7", "k2.7-code", "code")],
-            ("k2.7-code-highspeed", "moonshot-ai/kimi-k2.7-code-highspeed"),
-        ],
+        "model", ["k2.6", "k2.7", "k2.7-code", "moonshot-ai/kimi-k3", "nonsense", "kimi-code/missing"]
     )
-    def test_kimi_forces_thinking_for_every_selection_path(self, tmp_path, model, expected):
-        """Always-thinking models agree across the command, spool and discovery."""
-        captured_cmd = []
-
-        def fake_spawn(spool_id, cmd, cwd, env=None):
-            captured_cmd.extend(cmd)
-            return 12345
-
-        with (
-            patch("spindle.SPINDLE_DIR", tmp_path),
-            patch("spindle._spawn_detached", side_effect=fake_spawn),
-            patch("spindle._count_running", return_value=0),
-            patch("spindle._kimi_registered_models", return_value={expected}),
-        ):
-            spool_id = _kimi_spin_sync("Test", str(tmp_path), model, None, None, None, None)
-
-        assert captured_cmd[captured_cmd.index("-m") + 1] == expected
-        assert "--thinking" in captured_cmd
-        spool = json.loads((tmp_path / f"{spool_id}.json").read_text())
-        assert spool["model"] == expected
-        discovery = _get_harnesses()["kimi"]
-        if model is None:
-            assert discovery["default_model"] == expected
-        elif model in KIMI_MODEL_ALIASES:
-            assert discovery["models"][model] == expected
-
-    @pytest.mark.parametrize("model", [None, "k3.1", "k3.1-pro-highspeed", "moonshot-ai/kimi-k3.1-pro"])
-    def test_new_kimi_models_require_local_registration(self, tmp_path, model):
-        with (
-            patch("spindle.SPINDLE_DIR", tmp_path),
-            patch("spindle._kimi_registered_models", return_value={"moonshot-ai/kimi-k3"}),
-            patch("spindle._spawn_detached") as spawn,
-        ):
+    def test_kimi_unavailable_model_refuses_before_reservation(self, tmp_path, model):
+        with patch("spindle._try_reserve_slot_and_create") as reserve:
             result = _kimi_spin_sync("Test", str(tmp_path), model, None, None, None, None)
-        assert "not registered" in result
-        spawn.assert_not_called()
-        assert list(tmp_path.glob("kimi-*.json")) == []
-
-    def test_kimi_spin_rejects_unregistered_model(self, tmp_path):
-        """An unregistered model is rejected up front with a clear error instead of
-        letting kimi-cli silently fall back and emit only 'LLM not set'."""
-        spawned = []
-
-        def fake_spawn(spool_id, cmd, cwd, env=None):
-            spawned.append(cmd)
-            return 12345
-
-        with patch("spindle.SPINDLE_DIR", tmp_path):
-            with patch("spindle._spawn_detached", side_effect=fake_spawn):
-                with patch("spindle._count_running", return_value=0):
-                    # Only k2.6 is registered; the retired kimi-k2-thinking is not.
-                    with patch(
-                        "spindle._kimi_registered_models",
-                        return_value={"moonshot-ai/kimi-k2.6"},
-                    ):
-                        result = _kimi_spin_sync(
-                            prompt="Test",
-                            working_dir=str(tmp_path),
-                            model="moonshot-ai/kimi-k2-thinking",
-                            system_prompt=None,
-                            timeout=None,
-                            tags=None,
-                            env=None,
-                        )
-
         assert result.startswith("Error:")
-        assert "moonshot-ai/kimi-k2-thinking" in result
-        assert "LLM not set" in result
-        assert "interactive `/model`" in result
-        assert "/setup" not in result
-        # No process spawned and no spool slot left behind.
-        assert spawned == []
-        assert list(tmp_path.glob("kimi-*.json")) == []
+        assert model in result
+        reserve.assert_not_called()
 
-    def test_kimi_registered_models_unknown_when_no_config(self, tmp_path):
-        """Validation degrades to 'allow' (None) when the config can't be read."""
-        import spindle
+    def test_kimi_executable_in_writable_workspace_is_never_version_probed(self, tmp_path):
+        with (
+            patch("spindle._kimi_binary", return_value=str(tmp_path / "kimi")),
+            patch("spindle._kimi_binary_error") as probe,
+            patch("spindle._try_reserve_slot_and_create") as reserve,
+        ):
+            result = _kimi_spin_sync("Test", str(tmp_path), None, None, None, None, None)
+        assert "writable path overlaps its executable" in result
+        probe.assert_not_called()
+        reserve.assert_not_called()
 
-        missing = tmp_path / "nope" / "config.toml"
-        with patch("spindle._kimi_config_path", return_value=missing):
-            assert spindle._kimi_registered_models() is None
+    def test_kimi_missing_config_refuses(self, tmp_path):
+        with patch("spindle._kimi_registered_models", return_value=None):
+            result = _kimi_spin_sync("Test", str(tmp_path), None, None, None, None, None)
+        assert "Cannot read Kimi Code model configuration" in result
 
     def test_kimi_spin_requires_working_dir(self, tmp_path):
         """Kimi spin should require working_dir."""
@@ -4789,7 +4730,7 @@ class TestKimiHarness:
                     result = _kimi_spin_sync(
                         prompt="Test prompt",
                         working_dir=str(tmp_path),
-                        model="moonshot-ai/kimi-k2.6",
+                        model="kimi-code/kimi-for-coding",
                         system_prompt=None,
                         timeout=60,
                         tags="test",
@@ -4806,7 +4747,7 @@ class TestKimiHarness:
 
             assert spool["harness"] == "kimi"
             assert spool["prompt"] == "Test prompt"
-            assert spool["model"] == "moonshot-ai/kimi-k2.6"
+            assert spool["model"] == "kimi-code/kimi-for-coding"
             assert spool["timeout"] == 60
             assert "kimi" in spool["tags"]
             assert "test" in spool["tags"]
@@ -4814,9 +4755,7 @@ class TestKimiHarness:
             assert spool["watchdog_pid"] == 12345
             assert spool["pid"] is None
             assert "owner_pid" not in spool
-            # Kimi generates session_id upfront
-            assert spool["session_id"] is not None
-            assert len(spool["session_id"]) == 36  # UUID length
+            assert spool["session_id"] is None  # populated from the CLI stream
 
     def test_kimi_spin_builds_correct_command(self, tmp_path):
         """Kimi spin should build the correct CLI command with session ID."""
@@ -4832,32 +4771,32 @@ class TestKimiHarness:
                     _kimi_spin_sync(
                         prompt="Explain this code",
                         working_dir=str(tmp_path),
-                        model="moonshot-ai/kimi-k2.6",
+                        model="kimi-code/kimi-for-coding",
                         system_prompt=None,
                         timeout=None,
                         tags=None,
                         env=None,
                     )
 
-        assert captured_cmd[0] == "/usr/bin/bwrap"
+        assert captured_cmd[4] == "/usr/bin/bwrap"
         assert "--ro-bind" in captured_cmd
         assert "--tmpfs" in captured_cmd
-        assert "kimi-cli" in captured_cmd
-        assert "--session" in captured_cmd
-        assert "--print" in captured_cmd
-        assert "--yolo" in captured_cmd
+        assert "kimi" in captured_cmd
+        assert "--session" not in captured_cmd
+        assert "--print" not in captured_cmd
+        assert "--yolo" not in captured_cmd
         assert "--output-format" in captured_cmd
         assert "stream-json" in captured_cmd
         assert "-p" in captured_cmd
         assert "-m" in captured_cmd
-        assert "moonshot-ai/kimi-k2.6" in captured_cmd
-        assert "-w" in captured_cmd
+        assert "kimi-code/kimi-for-coding" in captured_cmd
+        assert "-w" not in captured_cmd
 
     def test_kimi_default_boundary_records_real_write_set(self, tmp_path):
         """Kimi's shared default label compiles to an external filesystem boundary,
         not a claim that kimi-cli itself has a careful approval mode."""
-        fake_home = tmp_path / "home"
-        kimi_state = fake_home / ".kimi"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
+        kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
 
         with patch("spindle.SPINDLE_DIR", tmp_path / "spools"):
@@ -4878,7 +4817,7 @@ class TestKimiHarness:
         assert spool["filesystem_boundary"] == {
             "kind": "bwrap",
             "root": "read-only",
-            "writable_paths": [str(tmp_path.resolve()), str(kimi_state.resolve())],
+            "writable_paths": [str(tmp_path.resolve()), *_kimi_state_mounts(kimi_state)],
             "readable_rebinds": [],
             "private_tmp": True,
             "private_run": True,
@@ -4888,8 +4827,8 @@ class TestKimiHarness:
         assert spool["execution_cwd"] == str(tmp_path.resolve())
 
     def test_kimi_nonshard_boundary_never_expands_cwd_from_git_metadata(self, tmp_path):
-        fake_home = tmp_path / "home"
-        kimi_state = fake_home / ".kimi"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
+        kimi_state = fake_home / ".kimi-code"
         working_dir = tmp_path / "subdir"
         kimi_state.mkdir(parents=True)
         working_dir.mkdir()
@@ -4899,19 +4838,18 @@ class TestKimiHarness:
             side_effect=AssertionError("non-shard boundary must not inspect Git metadata"),
         ):
             paths = spindle._kimi_boundary_write_paths(
-                "careful",
                 str(working_dir),
                 None,
                 None,
                 {"HOME": str(fake_home)},
             )
 
-        assert paths == [str(working_dir.resolve()), str(kimi_state.resolve())]
+        assert paths == [str(working_dir.resolve()), *_kimi_state_mounts(kimi_state)]
 
     @pytest.mark.parametrize("permission", ["readonly", "manual", "careful"])
     def test_kimi_shared_permission_names_do_not_claim_narrower_box(self, tmp_path, permission):
-        fake_home = tmp_path / "home"
-        kimi_state = fake_home / ".kimi"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
+        kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
         captured_cmd = []
 
@@ -4938,11 +4876,12 @@ class TestKimiHarness:
         binds = {
             (captured_cmd[i + 1], captured_cmd[i + 2]) for i, token in enumerate(captured_cmd[:-2]) if token == "--bind"
         }
-        assert (str(kimi_state.resolve()), str(kimi_state.resolve())) in binds
+        assert (str(kimi_state.resolve()), str(kimi_state.resolve())) not in binds
+        assert all((path, path) in binds for path in _kimi_state_mounts(kimi_state))
         assert (str(tmp_path.resolve()), str(tmp_path.resolve())) in binds
         assert spool["filesystem_boundary"]["writable_paths"] == [
             str(tmp_path.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
 
     def test_kimi_full_is_explicitly_uncontained(self, tmp_path):
@@ -4968,7 +4907,7 @@ class TestKimiHarness:
 
             spool = _read_spool(spool_id)
 
-        assert captured_cmd[0] == "kimi-cli"
+        assert captured_cmd[0] == "kimi"
         assert spool["filesystem_boundary"]["kind"] == "none"
         assert spool["filesystem_boundary"]["writable_paths"] == []
 
@@ -5026,12 +4965,12 @@ class TestKimiHarness:
                     system_prompt=None,
                     timeout=None,
                     tags=None,
-                    env={"KIMI_SHARE_DIR": ".kimi-state"},
+                    env={"KIMI_CODE_HOME": ".kimi-state"},
                     permission="shard",
                     shard=True,
                 )
 
-        assert result.startswith("Error: relative KIMI_SHARE_DIR")
+        assert result.startswith("Error: relative KIMI_CODE_HOME")
         reserve.assert_not_called()
         spawn_shard.assert_not_called()
 
@@ -5052,13 +4991,13 @@ class TestKimiHarness:
         kimi_state = tmp_path / "kimi-state"
         working_dir.mkdir()
         kimi_state.mkdir()
-        env = {"KIMI_SHARE_DIR": str(kimi_state)}
+        env = {"KIMI_CODE_HOME": str(kimi_state)}
         permission = "careful"
         research_target = None
         if reserved_path_source == "cwd":
             working_dir = Path("/tmp")
         elif reserved_path_source == "state":
-            env = {"KIMI_SHARE_DIR": "/tmp"}
+            env = {"KIMI_CODE_HOME": "/tmp"}
         elif reserved_path_source == "research":
             permission = "research"
             research_target = "file:/tmp/kimi-report.md"
@@ -5066,11 +5005,11 @@ class TestKimiHarness:
             permission = "research"
             research_target = "file:/dev/shm/kimi-report.md"
         elif reserved_path_source == "run-state":
-            env = {"KIMI_SHARE_DIR": "/run"}
+            env = {"KIMI_CODE_HOME": "/run"}
         elif reserved_path_source == "sys-state":
-            env = {"KIMI_SHARE_DIR": "/sys"}
+            env = {"KIMI_CODE_HOME": "/sys"}
         else:
-            env = {"KIMI_SHARE_DIR": "/proc/self"}
+            env = {"KIMI_CODE_HOME": "/proc/self"}
 
         with patch("spindle._try_reserve_slot_and_create") as reserve:
             result = _kimi_spin_sync(
@@ -5181,7 +5120,7 @@ class TestKimiHarness:
                     spool_id,
                     command,
                     str(work),
-                    spindle._kimi_contained_spawn_env(None),
+                    spindle._kimi_contained_spawn_env(spindle._process_env()),
                 )
                 spindle._finish_spawn_barrier(spool_id, start=True)
                 deadline = time.monotonic() + 5
@@ -5229,19 +5168,18 @@ class TestKimiHarness:
         )
         (worktree / "tracked.txt").write_text("changed\n")
 
-        fake_home = tmp_path / "home"
-        kimi_state = fake_home / ".kimi"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
+        kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
         process_env = os.environ.copy()
         process_env["HOME"] = str(fake_home)
         writable_paths = spindle._kimi_boundary_write_paths(
-            "careful",
             str(worktree),
             None,
             None,
             process_env,
         )
-        assert writable_paths == [str(worktree.resolve()), str(kimi_state.resolve())]
+        assert writable_paths == [str(worktree.resolve()), *_kimi_state_mounts(kimi_state)]
 
         command = _kimi_bwrap_wrap(
             ["/bin/sh", "-c", "printf 'contained\\n' > tracked.txt && ! git add tracked.txt"],
@@ -5264,8 +5202,8 @@ class TestKimiHarness:
     def test_kimi_shard_prompt_leaves_changes_uncommitted(self, tmp_path):
         worktree = tmp_path / "worktree"
         worktree.mkdir()
-        fake_home = tmp_path / "home"
-        (fake_home / ".kimi").mkdir(parents=True)
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
+        (fake_home / ".kimi-code").mkdir(parents=True)
         shard_info = {
             "worktree_path": str(worktree),
             "branch_name": "shard-kimi",
@@ -5302,8 +5240,8 @@ class TestKimiHarness:
         worktree = tmp_path / "worktree"
         requested_cwd = worktree / "src"
         requested_cwd.mkdir(parents=True)
-        fake_home = tmp_path / "home"
-        kimi_state = fake_home / ".kimi"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
+        kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
         shard_info = {
             "worktree_path": str(worktree),
@@ -5337,12 +5275,11 @@ class TestKimiHarness:
 
         assert captured["cwd"] == str(requested_cwd.resolve())
         assert captured["cmd"][captured["cmd"].index("--chdir") + 1] == str(requested_cwd.resolve())
-        assert captured["cmd"][captured["cmd"].index("-w") + 1] == str(requested_cwd.resolve())
         assert spool["execution_cwd"] == str(requested_cwd.resolve())
         assert spool["shard"]["worktree_path"] == str(worktree.resolve())
         assert spool["filesystem_boundary"]["writable_paths"] == [
             str(worktree.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
 
     def test_kimi_new_shard_uses_canonical_worktree_path(self, tmp_path):
@@ -5379,7 +5316,7 @@ class TestKimiHarness:
                                 system_prompt=None,
                                 timeout=None,
                                 tags=None,
-                                env={"KIMI_SHARE_DIR": str(kimi_state)},
+                                env={"KIMI_CODE_HOME": str(kimi_state)},
                                 permission="shard",
                                 shard=True,
                             )
@@ -5421,7 +5358,7 @@ class TestKimiHarness:
                                 system_prompt=None,
                                 timeout=None,
                                 tags=None,
-                                env={"KIMI_SHARE_DIR": str(kimi_state)},
+                                env={"KIMI_CODE_HOME": str(kimi_state)},
                                 permission="shard",
                                 shard=True,
                             )
@@ -5460,6 +5397,7 @@ class TestKimiHarness:
             "shard_source_dir": str(tmp_path),
             "base_branch": "main",
             "harness": "kimi",
+            "kimi_protocol": "code-2",
         }
 
         with patch("spindle.SPINDLE_DIR", tmp_path / "spools"):
@@ -5507,13 +5445,23 @@ class TestKimiHarness:
         assert "You are a math tutor" in combined
         assert "What is 2+2?" in combined
 
-    def test_kimi_spin_passes_env(self, tmp_path):
-        """Kimi spin should pass env to _spawn_detached."""
+    def test_kimi_spin_passes_sanitized_env_to_child(self, tmp_path, monkeypatch):
+        """The detached launcher blanks hooks from every environment source."""
+        env_file = tmp_path / "env"
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+        monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+        monkeypatch.setenv("GCONV_PATH", "/process/conversion")
         captured_env = []
+        spawn_detached = spindle._spawn_detached
 
         def fake_spawn(spool_id, cmd, cwd, env=None):
-            captured_env.append(env)
-            return 12345
+            # Edit the file after preflight, so the final merge must enforce the filter.
+            env_file.write_text("LD_LIBRARY_PATH=/file/library\nFILE_SETTING=kept\nKIMI_API_KEY=file-key\n")
+            with patch("spindle.subprocess.Popen", return_value=MagicMock(pid=12345)) as popen:
+                pid = spawn_detached(spool_id, cmd, cwd, env)
+                assert Path(popen.call_args.args[0][-len(cmd) + 2]).name == "kimi_box.py"
+            captured_env.append(popen.call_args.kwargs["env"])
+            return pid
 
         with patch("spindle.SPINDLE_DIR", tmp_path):
             with patch("spindle._spawn_detached", side_effect=fake_spawn):
@@ -5539,6 +5487,9 @@ class TestKimiHarness:
                     )
 
         assert captured_env[0]["KIMI_API_KEY"] == "test-key"
+        assert captured_env[0]["FILE_SETTING"] == "kept"
+        assert captured_env[0]["LD_LIBRARY_PATH"] == ""
+        assert captured_env[0]["GCONV_PATH"] == ""
         assert captured_env[0]["LD_PRELOAD"] == ""
         assert captured_env[0]["LD_AUDIT"] == ""
         assert captured_env[0]["BASH_ENV"] == ""
@@ -5592,8 +5543,8 @@ class TestKimiHarness:
         assert f"Write your final report to exactly {target}" in prompt
 
     def test_kimi_research_adds_output_to_required_writable_working_dir(self, tmp_path):
-        fake_home = tmp_path / "home"
-        kimi_state = fake_home / ".kimi"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
+        kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
         working_dir = tmp_path / "project"
         working_dir.mkdir()
@@ -5627,12 +5578,13 @@ class TestKimiHarness:
             (captured_cmd[i + 1], captured_cmd[i + 2]) for i, token in enumerate(captured_cmd[:-2]) if token == "--bind"
         }
         assert (str(output_dir.resolve()), str(output_dir.resolve())) in binds
-        assert (str(kimi_state.resolve()), str(kimi_state.resolve())) in binds
+        assert (str(kimi_state.resolve()), str(kimi_state.resolve())) not in binds
+        assert all((path, path) in binds for path in _kimi_state_mounts(kimi_state))
         assert (str(working_dir.resolve()), str(working_dir.resolve())) in binds
         assert spool["filesystem_boundary"]["writable_paths"] == [
             str(working_dir.resolve()),
             str(output_dir.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
 
     def test_kimi_unspool_complete(self, tmp_path):
@@ -5644,6 +5596,7 @@ class TestKimiHarness:
                 "status": "complete",
                 "result": "Hello from Kimi CLI",
                 "harness": "kimi",
+                "kimi_protocol": "code-2",
                 "created_at": datetime.now().isoformat(),
             }
             _write_spool(spool_id, spool)
@@ -5660,6 +5613,7 @@ class TestKimiHarness:
                 "status": "error",
                 "error": "kimi CLI not found",
                 "harness": "kimi",
+                "kimi_protocol": "code-2",
                 "created_at": datetime.now().isoformat(),
             }
             _write_spool(spool_id, spool)
@@ -5687,9 +5641,10 @@ class TestKimiHarness:
                 with patch("spindle._count_running", return_value=0):
                     original_spool = {
                         "id": "kimi-original",
+                        "kimi_protocol": "code-2",
                         "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
                         "working_dir": str(tmp_path),
-                        "model": "moonshot-ai/kimi-k2-thinking",
+                        "model": "kimi-code/kimi-for-coding",
                         "env": None,
                     }
 
@@ -5699,14 +5654,14 @@ class TestKimiHarness:
                         original_spool=original_spool,
                     )
 
-        assert "kimi-cli" in captured_cmd
+        assert "kimi" in captured_cmd
         assert "--session" in captured_cmd
         # The exact session ID should be in the command
         assert "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" in captured_cmd
-        assert "--print" in captured_cmd
+        assert "--print" not in captured_cmd
         assert "Follow up question" in captured_cmd
 
-    def test_kimi_respin_inherits_thinking_flag(self, tmp_path):
+    def test_kimi_respin_uses_model_capability_without_thinking_flag(self, tmp_path):
         """Respinning a spool whose stored state has thinking=True re-appends --thinking."""
         captured_cmd = []
 
@@ -5719,9 +5674,10 @@ class TestKimiHarness:
                 with patch("spindle._count_running", return_value=0):
                     original_spool = {
                         "id": "kimi-original",
+                        "kimi_protocol": "code-2",
                         "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
                         "working_dir": str(tmp_path),
-                        "model": "moonshot-ai/kimi-k2.6",
+                        "model": "kimi-code/kimi-for-coding",
                         "thinking": True,
                         "env": None,
                     }
@@ -5732,7 +5688,7 @@ class TestKimiHarness:
                         original_spool=original_spool,
                     )
 
-        assert "--thinking" in captured_cmd
+        assert "--thinking" not in captured_cmd
 
     def test_kimi_respin_without_thinking_omits_flag(self, tmp_path):
         """Respinning a spool whose stored state lacks thinking must not add --thinking."""
@@ -5747,9 +5703,10 @@ class TestKimiHarness:
                 with patch("spindle._count_running", return_value=0):
                     original_spool = {
                         "id": "kimi-original",
+                        "kimi_protocol": "code-2",
                         "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
                         "working_dir": str(tmp_path),
-                        "model": "moonshot-ai/kimi-k2.6",
+                        "model": "kimi-code/kimi-for-coding",
                         "thinking": False,
                         "env": None,
                     }
@@ -5762,28 +5719,39 @@ class TestKimiHarness:
 
         assert "--thinking" not in captured_cmd
 
-    def test_kimi_respin_replays_recorded_boundary_and_execution_cwd(self, tmp_path):
-        fake_home = tmp_path / "home"
-        kimi_state = fake_home / ".kimi"
+    def test_kimi_respin_replays_recorded_boundary_and_execution_cwd(self, tmp_path, monkeypatch):
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
+        kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
         source = tmp_path / "source"
         worktree = tmp_path / "worktree"
         source.mkdir()
         worktree.mkdir()
+        env_file = tmp_path / "env"
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+        monkeypatch.delenv("BASH_ENV", raising=False)
+        monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
         captured = {}
+        spawn_detached = spindle._spawn_detached
 
         def fake_spawn(spool_id, cmd, cwd, env=None):
             captured["cmd"] = list(cmd)
             captured["cwd"] = cwd
-            captured["env"] = env
-            return 12345
+            env_file.write_text(
+                f"BASH_ENV=/file/startup\nLD_LIBRARY_PATH=/file/library\nFILE_SETTING=kept\nKIMI_CODE_HOME={source}\n"
+            )
+            with patch("spindle.subprocess.Popen", return_value=MagicMock(pid=12345)) as popen:
+                pid = spawn_detached(spool_id, cmd, cwd, env)
+            captured["env"] = popen.call_args.kwargs["env"]
+            return pid
 
         original_spool = {
             "id": "kimi-original",
+            "kimi_protocol": "code-2",
             "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
             "working_dir": str(source),
             "execution_cwd": str(worktree),
-            "model": "moonshot-ai/kimi-k2.6",
+            "model": "kimi-code/kimi-for-coding",
             "thinking": False,
             "env": {
                 "HOME": str(fake_home),
@@ -5801,7 +5769,7 @@ class TestKimiHarness:
             "filesystem_boundary": {
                 "kind": "bwrap",
                 "root": "read-only",
-                "writable_paths": [str(worktree), str(kimi_state)],
+                "writable_paths": [str(worktree), *_kimi_state_mounts(kimi_state)],
                 "readable_rebinds": [],
                 "private_tmp": True,
                 "private_run": True,
@@ -5826,10 +5794,14 @@ class TestKimiHarness:
             spool = _read_spool(spool_id)
 
         assert captured["cwd"] == str(worktree.resolve())
-        assert captured["cmd"][0] == "/usr/bin/bwrap"
+        assert captured["cmd"][4] == "/usr/bin/bwrap"
         assert captured["cmd"][captured["cmd"].index("--chdir") + 1] == str(worktree.resolve())
-        assert captured["cmd"][captured["cmd"].index("-w") + 1] == str(worktree.resolve())
         assert captured["env"]["HOME"] == str(fake_home)
+        assert captured["env"]["KIMI_CODE_HOME"] == str(kimi_state)
+        assert captured["env"]["KIMI_CODE_SESSION_LOCK"] == "1"
+        assert captured["env"]["FILE_SETTING"] == "kept"
+        assert captured["env"]["BASH_ENV"] == ""
+        assert captured["env"]["LD_LIBRARY_PATH"] == ""
         assert captured["env"]["LD_PRELOAD"] == ""
         assert captured["env"]["ENV"] == ""
         assert captured["env"]["SHELLOPTS"] == ""
@@ -5837,79 +5809,46 @@ class TestKimiHarness:
         assert spool["execution_cwd"] == str(worktree.resolve())
         assert spool["filesystem_boundary"] == original_spool["filesystem_boundary"]
 
-    @pytest.mark.parametrize("shard_created_by_spool", [False, True])
-    def test_kimi_legacy_respin_recovers_original_execution_cwd(self, tmp_path, shard_created_by_spool):
-        fake_home = tmp_path / "home"
-        (fake_home / ".kimi").mkdir(parents=True)
-        source = tmp_path / "source"
-        worktree = tmp_path / "worktree"
-        requested_subdir = worktree / "src"
-        source.mkdir()
-        requested_subdir.mkdir(parents=True)
-        working_dir = source if shard_created_by_spool else requested_subdir
-        expected_cwd = worktree if shard_created_by_spool else requested_subdir
-        captured = {}
-
-        def fake_spawn(spool_id, cmd, cwd, env=None):
-            captured["cmd"] = list(cmd)
-            captured["cwd"] = cwd
-            return 12345
-
-        original_spool = {
-            "id": "kimi-legacy",
-            "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-            "working_dir": str(working_dir),
-            "model": "moonshot-ai/kimi-k2.6",
-            "thinking": False,
-            "env": {"HOME": str(fake_home)},
-            "permission": "shard",
-            "shard": {
-                "worktree_path": str(worktree),
-                "branch_name": "shard-kimi",
-                "shard_id": "kimi",
-            },
-            "shard_created_by_spool": shard_created_by_spool,
-        }
-
-        with patch("spindle.SPINDLE_DIR", tmp_path / "spools"):
-            with patch("spindle._spawn_detached", side_effect=fake_spawn):
-                with patch("spindle._count_running", return_value=0):
-                    spool_id = _kimi_respin_sync(
-                        session_id=original_spool["session_id"],
-                        prompt="Continue",
-                        original_spool=original_spool,
-                    )
-
-            spool = _read_spool(spool_id)
-
-        expected_cwd = str(expected_cwd.resolve())
-        assert captured["cwd"] == expected_cwd
-        assert captured["cmd"][captured["cmd"].index("--chdir") + 1] == expected_cwd
-        assert captured["cmd"][captured["cmd"].index("-w") + 1] == expected_cwd
-        assert spool["execution_cwd"] == expected_cwd
-        assert spool["filesystem_boundary"]["writable_paths"][0] == str(worktree.resolve())
+    def test_kimi_legacy_respin_refuses_without_bwrap(self, tmp_path):
+        with (
+            patch("spindle._try_reserve_slot_and_create") as reserve,
+            patch("spindle._kimi_bwrap_binary", return_value=None) as bwrap,
+        ):
+            result = _kimi_respin_sync(
+                "old-uuid",
+                "Continue",
+                {
+                    "working_dir": str(tmp_path),
+                    "model": "moonshot-ai/kimi-k3",
+                    "permission": "careful",
+                },
+            )
+        assert "Legacy Kimi 1.x sessions cannot resume" in result
+        reserve.assert_not_called()
+        bwrap.assert_not_called()
 
     @pytest.mark.parametrize("substituted_path", ["work", "state"])
     def test_kimi_respin_refuses_symlink_substitution(self, tmp_path, substituted_path):
         work = tmp_path / "work"
-        kimi_state = tmp_path / "home" / ".kimi"
+        kimi_state = tmp_path / "home" / ".kimi-code"
         victim = tmp_path / "victim"
         work.mkdir()
         kimi_state.mkdir(parents=True)
         victim.mkdir()
         original_spool = {
             "id": "kimi-original",
+            "kimi_protocol": "code-2",
             "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
             "working_dir": str(work),
             "execution_cwd": str(work),
-            "model": "moonshot-ai/kimi-k2.6",
+            "model": "kimi-code/kimi-for-coding",
             "thinking": False,
             "env": {"HOME": str(tmp_path / "home")},
             "permission": "careful",
             "filesystem_boundary": {
                 "kind": "bwrap",
                 "root": "read-only",
-                "writable_paths": [str(work), str(kimi_state)],
+                "writable_paths": [str(work), *_kimi_state_mounts(kimi_state)],
                 "readable_rebinds": [],
                 "private_tmp": True,
                 "private_run": True,
@@ -5937,7 +5876,7 @@ class TestKimiHarness:
         source = tmp_path / "source"
         original_worktree = tmp_path / "original-worktree"
         retry_worktree = tmp_path / "retry-worktree"
-        kimi_state = tmp_path / "home" / ".kimi"
+        kimi_state = tmp_path / "home" / ".kimi-code"
         output = tmp_path / "research-output"
         for path in (source, original_worktree, retry_worktree, kimi_state, output):
             path.mkdir(parents=True)
@@ -5954,7 +5893,7 @@ class TestKimiHarness:
         original_writable_paths = [
             str(original_worktree.resolve()),
             str(output.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
         original = {
             "id": "kimi-retry-original",
@@ -5962,7 +5901,7 @@ class TestKimiHarness:
             "prompt": "Continue the research edit",
             "working_dir": str(source),
             "execution_cwd": str(original_worktree),
-            "model": "moonshot-ai/kimi-k2.6",
+            "model": "kimi-code/kimi-for-coding",
             "system_prompt": "Keep the report concise",
             "timeout": 120,
             "tags": ["kimi", "research"],
@@ -5981,6 +5920,7 @@ class TestKimiHarness:
                 "isolated_processes": True,
             },
             "harness": "kimi",
+            "kimi_protocol": "code-2",
             "created_at": datetime.now().isoformat(),
         }
         captured = {}
@@ -6009,7 +5949,7 @@ class TestKimiHarness:
         assert retry["filesystem_boundary"]["writable_paths"] == [
             str(retry_worktree.resolve()),
             str(output.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
         assert str(source.resolve()) not in retry["filesystem_boundary"]["writable_paths"]
         assert str(original_worktree.resolve()) not in retry["filesystem_boundary"]["writable_paths"]
@@ -6018,7 +5958,7 @@ class TestKimiHarness:
         _retry = spool_retry.fn if hasattr(spool_retry, "fn") else spool_retry
         source = tmp_path / "source"
         worktree = tmp_path / "worktree"
-        kimi_state = tmp_path / "home" / ".kimi"
+        kimi_state = tmp_path / "home" / ".kimi-code"
         for path in (source, worktree, kimi_state):
             path.mkdir(parents=True)
         original = {
@@ -6026,13 +5966,14 @@ class TestKimiHarness:
             "status": "error",
             "prompt": "Retry the edit",
             "working_dir": str(source),
-            "model": "moonshot-ai/kimi-k2.6",
+            "model": "kimi-code/kimi-for-coding",
             "tags": ["kimi"],
             "env": {"HOME": str(tmp_path / "home")},
             "permission": "shard",
             "shard": None,
             "base_branch": "main",
             "harness": "kimi",
+            "kimi_protocol": "code-2",
             "created_at": datetime.now().isoformat(),
         }
         shard = {
@@ -6062,7 +6003,7 @@ class TestKimiHarness:
         assert retry["shard"]["worktree_path"] == str(worktree.resolve())
         assert retry["filesystem_boundary"]["writable_paths"] == [
             str(worktree.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
         assert str(source.resolve()) not in retry["filesystem_boundary"]["writable_paths"]
 
@@ -6075,10 +6016,11 @@ class TestKimiHarness:
 
         original_spool = {
             "id": "kimi-original",
+            "kimi_protocol": "code-2",
             "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
             "working_dir": str(tmp_path),
             "execution_cwd": str(tmp_path),
-            "model": "moonshot-ai/kimi-k2.6",
+            "model": "kimi-code/kimi-for-coding",
             "thinking": False,
             "env": None,
             "permission": "full",
@@ -6107,7 +6049,7 @@ class TestKimiHarness:
 
             spool = _read_spool(spool_id)
 
-        assert captured_cmd[0] == "kimi-cli"
+        assert captured_cmd[0] == "kimi"
         assert spool["filesystem_boundary"]["kind"] == "none"
 
 
@@ -6505,13 +6447,14 @@ class TestSpawnFailureRecovery:
         working_dir = tmp_path / "work"
         kimi_home = tmp_path / "home"
         working_dir.mkdir()
-        (kimi_home / ".kimi").mkdir(parents=True)
+        (kimi_home / ".kimi-code").mkdir(parents=True)
         with patch("spindle.SPINDLE_DIR", tmp_path):
             with patch("spindle._count_running", return_value=0):
                 with (
                     patch("spindle._kimi_validate_model", return_value=None),
+                    patch("spindle._kimi_binary_error", return_value=None),
                     patch("spindle._kimi_bwrap_binary", return_value="/usr/bin/bwrap"),
-                    patch("spindle._spawn_detached", side_effect=FileNotFoundError("kimi-cli not found")),
+                    patch("spindle._spawn_detached", side_effect=FileNotFoundError("kimi not found")),
                 ):
                     result = _kimi_spin_sync(
                         prompt="test prompt",
@@ -6568,14 +6511,15 @@ class TestSpawnFailureRecovery:
                                     elif harness == "gemini":
                                         result = spindle._gemini_spin_sync(**common)
                                     else:
-                                        kimi_share_dir = tmp_path / "kimi-state"
+                                        kimi_share_dir = tmp_path.parent / f"{tmp_path.name}-kimi-state"
                                         kimi_share_dir.mkdir()
                                         kimi_common = {
                                             **common,
-                                            "env": {"KIMI_SHARE_DIR": str(kimi_share_dir)},
+                                            "env": {"KIMI_CODE_HOME": str(kimi_share_dir)},
                                         }
                                         with (
                                             patch("spindle._kimi_validate_model", return_value=None),
+                                            patch("spindle._kimi_binary_error", return_value=None),
                                             patch("spindle._kimi_bwrap_binary", return_value="/usr/bin/bwrap"),
                                         ):
                                             result = spindle._kimi_spin_sync(**kimi_common)
@@ -11630,7 +11574,8 @@ class TestReviewTagTimeout:
         elif harness == "gemini":
             result = _gemini_spin_sync("review task", str(tmp_path), None, None, explicit, "review", None)
         else:
-            monkeypatch.setattr(spindle, "_kimi_validate_model", lambda _model: None)
+            monkeypatch.setattr(spindle, "_kimi_validate_model", lambda *_args: None)
+            monkeypatch.setattr(spindle, "_kimi_binary_error", lambda *_args: None)
             result = _kimi_spin_sync(
                 "review task",
                 str(tmp_path),
@@ -11731,6 +11676,7 @@ class TestReviewTagTimeout:
             "status": "complete",
             "session_id": "session",
             "harness": harness,
+            "kimi_protocol": "code-2",
             "working_dir": str(tmp_path),
             "timeout": 17,
             "tags": ["batch"],
@@ -11753,7 +11699,8 @@ class TestReviewTagTimeout:
         elif harness == "gemini":
             result = spindle._gemini_respin_sync("session", "continue", original)
         else:
-            monkeypatch.setattr(spindle, "_kimi_validate_model", lambda _model: None)
+            monkeypatch.setattr(spindle, "_kimi_validate_model", lambda *_args: None)
+            monkeypatch.setattr(spindle, "_kimi_binary_error", lambda *_args: None)
             result = _kimi_respin_sync("session", "continue", original)
 
         assert result == "captured"
@@ -11767,6 +11714,7 @@ class TestReviewTagTimeout:
             "status": "complete",
             "session_id": "session",
             "harness": harness,
+            "kimi_protocol": "code-2",
             "working_dir": str(tmp_path),
             "timeout": None,
             "timeout_disabled": True,
@@ -11790,7 +11738,8 @@ class TestReviewTagTimeout:
         elif harness == "gemini":
             result = spindle._gemini_respin_sync("session", "continue", original)
         else:
-            monkeypatch.setattr(spindle, "_kimi_validate_model", lambda _model: None)
+            monkeypatch.setattr(spindle, "_kimi_validate_model", lambda *_args: None)
+            monkeypatch.setattr(spindle, "_kimi_binary_error", lambda *_args: None)
             result = _kimi_respin_sync("session", "continue", original)
 
         assert result == "captured"
@@ -11804,6 +11753,7 @@ class TestReviewTagTimeout:
             "status": "error",
             "prompt": "review task",
             "harness": harness,
+            "kimi_protocol": "code-2",
             "working_dir": str(tmp_path),
             "timeout": None,
             "timeout_disabled": True,
@@ -11827,7 +11777,8 @@ class TestReviewTagTimeout:
             monkeypatch.setattr(spindle, "_codex_auth_mode", lambda *_args: "chatgpt")
             monkeypatch.setattr(spindle, "_codex_sandbox_refusal", lambda *_args: None)
         elif harness == "kimi":
-            monkeypatch.setattr(spindle, "_kimi_validate_model", lambda _model: None)
+            monkeypatch.setattr(spindle, "_kimi_validate_model", lambda *_args: None)
+            monkeypatch.setattr(spindle, "_kimi_binary_error", lambda *_args: None)
 
         result = asyncio.run(spindle.spool_retry.fn("original"))
 
@@ -12970,6 +12921,12 @@ def _make_profile(root, name, config):
 class TestProfiles:
     """Tests for the lodged-profile feature (base harness + overrides)."""
 
+    @pytest.fixture(autouse=True)
+    def env_file(self, tmp_path, monkeypatch):
+        path = tmp_path / "env"
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", path)
+        return path
+
     @pytest.fixture
     def profiles_root(self, tmp_path, monkeypatch):
         """Isolate the canonical profiles root to a per-test tmp dir.
@@ -13037,9 +12994,39 @@ class TestProfiles:
         assert _resolve_profile_value("${MY_TOKEN}", "p") == "secret-123"
         assert _resolve_profile_value("prefix-${MY_TOKEN}-suffix", "p") == "prefix-secret-123-suffix"
 
-    def test_resolve_env_var_unset_left_literal(self, monkeypatch):
+    def test_resolve_env_var_unset_fails_with_profile_variable_and_file(self, monkeypatch, env_file):
         monkeypatch.delenv("DEFINITELY_UNSET_VAR", raising=False)
-        assert _resolve_profile_value("${DEFINITELY_UNSET_VAR}", "p") == "${DEFINITELY_UNSET_VAR}"
+        with pytest.raises(ValueError) as exc:
+            _resolve_profile_value("${DEFINITELY_UNSET_VAR}", "p")
+        message = str(exc.value)
+        assert "p" in message
+        assert "DEFINITELY_UNSET_VAR" in message
+        assert str(env_file) in message
+
+    def test_resolve_env_var_from_shared_file(self, monkeypatch, env_file):
+        monkeypatch.delenv("FILE_ONLY_TOKEN", raising=False)
+        env_file.write_text("FILE_ONLY_TOKEN=from-file\n")
+        assert _resolve_profile_value("${FILE_ONLY_TOKEN}", "p") == "from-file"
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            {"base_url": "${MISSING_PROFILE_VALUE}"},
+            {"api_key": "${MISSING_PROFILE_VALUE}"},
+            {"config_dir": "${MISSING_PROFILE_VALUE}"},
+            {"env": {"EXTRA": "${MISSING_PROFILE_VALUE}"}},
+            {"extra_args": ["${MISSING_PROFILE_VALUE}"]},
+        ],
+    )
+    def test_every_resolved_profile_field_fails_on_missing_variable(self, profiles_root, monkeypatch, env_file, config):
+        monkeypatch.delenv("MISSING_PROFILE_VALUE", raising=False)
+        _make_profile(profiles_root, "missing", config)
+        with pytest.raises(ValueError) as exc:
+            _resolve_profile_overrides(_load_profile("missing"))
+        message = str(exc.value)
+        assert "missing" in message
+        assert "MISSING_PROFILE_VALUE" in message
+        assert str(env_file) in message
 
     def test_resolve_non_string_passthrough(self):
         assert _resolve_profile_value(42, "p") == 42
@@ -13109,6 +13096,19 @@ class TestProfiles:
         ov = _resolve_profile_overrides(_load_profile("flagsonly"))
         assert "CLAUDE_CONFIG_DIR" not in ov["env"]
         assert "ANTHROPIC_BASE_URL" not in ov["env"]
+
+    def test_config_dir_creation_warning_never_logs_resolved_file_value(self, profiles_root, env_file, caplog):
+        sentinel = "SENTINEL-RESOLVED-CONFIG-DIR-MUST-NOT-LOG"
+        env_file.write_text(f"PROFILE_CONFIG_DIR=/proc/{sentinel}/claude\n")
+        _make_profile(profiles_root, "alt", {"config_dir": "${PROFILE_CONFIG_DIR}"})
+
+        with caplog.at_level(logging.WARNING, logger="spindle"):
+            overrides = _resolve_profile_overrides(_load_profile("alt"))
+
+        assert overrides["env"]["CLAUDE_CONFIG_DIR"].endswith(sentinel + "/claude")
+        assert sentinel not in caplog.text
+        assert "profile alt" in caplog.text
+        assert "could not create resolved config_dir" in caplog.text
 
     def test_base_url_non_claude_raises(self, profiles_root):
         _make_profile(profiles_root, "weird", {"harness": "codex", "base_url": "https://x"})
@@ -13226,6 +13226,39 @@ class TestProfiles:
         assert "error" in parsed
         assert "base_url" in parsed["error"]
 
+    def test_missing_profile_variable_refuses_before_spool_creation(
+        self, profiles_root, tmp_path, monkeypatch, env_file
+    ):
+        monkeypatch.delenv("MISSING_LAUNCH_KEY", raising=False)
+        _make_profile(profiles_root, "missing", {"api_key": "${MISSING_LAUNCH_KEY}"})
+        before = set(spindle.SPINDLE_DIR.iterdir())
+
+        result = asyncio.run(self._spin()("x", harness="missing", working_dir=str(tmp_path)))
+
+        parsed = json.loads(result)
+        assert "MISSING_LAUNCH_KEY" in parsed["error"]
+        assert "missing" in parsed["error"]
+        assert str(env_file) in parsed["error"]
+        assert set(spindle.SPINDLE_DIR.iterdir()) == before
+
+    def test_cli_missing_profile_variable_exits_before_spin(
+        self, profiles_root, tmp_path, monkeypatch, env_file, capsys
+    ):
+        monkeypatch.delenv("MISSING_CLI_KEY", raising=False)
+        _make_profile(profiles_root, "missing-cli", {"api_key": "${MISSING_CLI_KEY}"})
+        argv = ["spindle", "spin", "x", "--harness", "missing-cli", "--working-dir", str(tmp_path)]
+
+        with patch.object(spindle.sys, "argv", argv):
+            with patch.object(spindle, "_spin_sync", side_effect=AssertionError("must not launch")):
+                with pytest.raises(SystemExit) as exc:
+                    spindle.main()
+
+        assert exc.value.code == 1
+        message = json.loads(capsys.readouterr().out)["error"]
+        assert "missing-cli" in message
+        assert "MISSING_CLI_KEY" in message
+        assert str(env_file) in message
+
     def test_builtin_wins_collision(self, profiles_root, tmp_path, caplog):
         # A profile named like a built-in must not shadow it.
         _make_profile(
@@ -13334,13 +13367,42 @@ class TestProfiles:
         # Non-profile respin does not re-specify --model (legacy behavior).
         assert "--model" not in captured["cmd"]
 
+    def test_respin_missing_profile_variable_refuses_before_spool_creation(
+        self, profiles_root, tmp_path, monkeypatch, env_file
+    ):
+        monkeypatch.delenv("MISSING_RESPIN_KEY", raising=False)
+        _make_profile(profiles_root, "alt", {"api_key": "${MISSING_RESPIN_KEY}"})
+        _write_spool(
+            "missing-respin-source",
+            {
+                "id": "missing-respin-source",
+                "status": "complete",
+                "session_id": "missing-respin-session",
+                "profile": "alt",
+                "env": None,
+                "working_dir": str(tmp_path),
+                "harness": "claude-code",
+                "created_at": datetime.now().isoformat(),
+            },
+        )
+        before = set(spindle.SPINDLE_DIR.iterdir())
+
+        result = _respin_sync("missing-respin-source", "again")
+
+        assert result.startswith("Error:")
+        assert "alt" in result
+        assert "MISSING_RESPIN_KEY" in result
+        assert str(env_file) in result
+        assert set(spindle.SPINDLE_DIR.iterdir()) == before
+
     # --- secret handling ---------------------------------------------------
 
-    def test_resolved_secret_never_persisted(self, profiles_root, tmp_path, monkeypatch):
+    def test_resolved_secret_never_persisted(self, profiles_root, tmp_path, monkeypatch, env_file):
         """A profile-resolved secret reaches the spawned child but is never
         written to the spool JSON, nor surfaced via spool_info / spool_export."""
         sentinel = "SENTINEL-SECRET-DO-NOT-PERSIST-9f3a2b"
-        monkeypatch.setenv("ALT_KEY", sentinel)
+        monkeypatch.delenv("ALT_KEY", raising=False)
+        env_file.write_text(f"ALT_KEY={sentinel}\n")
         _make_profile(
             profiles_root,
             "alt",
@@ -13522,6 +13584,33 @@ class TestProfiles:
         assert called_profiles.count("alt") == 3
 
     # --- retry profile re-resolution --------------------------------------
+
+    def test_retry_missing_profile_variable_refuses_before_spool_creation(
+        self, profiles_root, tmp_path, monkeypatch, env_file
+    ):
+        monkeypatch.delenv("MISSING_RETRY_KEY", raising=False)
+        _make_profile(profiles_root, "alt", {"api_key": "${MISSING_RETRY_KEY}"})
+        _write_spool(
+            "retry-source",
+            {
+                "id": "retry-source",
+                "status": "error",
+                "profile": "alt",
+                "working_dir": str(tmp_path),
+                "harness": "claude-code",
+                "created_at": datetime.now().isoformat(),
+            },
+        )
+        before = set(spindle.SPINDLE_DIR.iterdir())
+        with patch("spindle._spawn_detached") as spawn:
+            result = asyncio.run(spool_retry.fn("retry-source"))
+
+        assert result.startswith("Error:")
+        assert "profile 'alt'" in result
+        assert "MISSING_RETRY_KEY" in result
+        assert str(env_file) in result
+        assert set(spindle.SPINDLE_DIR.iterdir()) == before
+        spawn.assert_not_called()
 
     def test_retry_reresolves_profile_secret_not_persisted(self, profiles_root, tmp_path, monkeypatch):
         """Retrying a profile spool re-resolves the alt endpoint/key/model/extra_args
