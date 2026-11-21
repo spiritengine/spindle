@@ -10494,10 +10494,10 @@ KIMI_MODEL_ALIASES = {
 KIMI_UNAVAILABLE_ALIASES = {"k2.6", "k2.7", "k2.7-code"}
 
 
-def _kimi_binary() -> str:
+def _kimi_binary() -> Optional[str]:
     """Prefer the Code installer location; never select the old kimi-cli binary."""
     installed = Path.home() / ".kimi-code" / "bin" / "kimi"
-    return str(installed) if installed.is_file() else (shutil.which("kimi") or "kimi")
+    return str(installed) if installed.is_file() else shutil.which("kimi")
 
 
 _KIMI_VERSION_TIMEOUT = 20
@@ -11180,6 +11180,8 @@ def _kimi_spin_sync(
     if model_error:
         return model_error
     kimi_binary = _kimi_binary()
+    if kimi_binary is None:
+        return "Error: Kimi Code CLI 'kimi' was not found on PATH"
 
     # Refuse before reserving a slot or creating a worktree. bwrap itself cannot
     # fail open: if it later cannot construct the namespace, Kimi Code never runs.
@@ -11378,6 +11380,8 @@ def _kimi_respin_sync(
     original_spool: dict,
 ) -> str:
     """Synchronous implementation of kimi_respin - continues Kimi session."""
+    if original_spool.get("kimi_protocol") != "code-2":
+        return "Error: Legacy Kimi 1.x sessions cannot resume in Kimi Code 2.x; start a fresh spin."
     working_dir = original_spool.get("working_dir")
     if not working_dir:
         return "Error: original spool missing working_dir"
@@ -11393,9 +11397,6 @@ def _kimi_respin_sync(
     if isinstance(original_boundary, dict) and original_boundary.get("kind") in {"bwrap", "none"}:
         use_bwrap = original_boundary["kind"] == "bwrap"
     else:
-        # Legacy Kimi records did not persist a boundary or permission. Contain
-        # them at the default working-directory write set rather than inheriting
-        # the old unrestricted launch.
         use_bwrap = original_spool.get("permission") != "full" or bool(original_spool.get("shard"))
 
     bwrap_bin = _kimi_bwrap_binary(process_env) if use_bwrap else None
@@ -11406,8 +11407,6 @@ def _kimi_respin_sync(
         )
         return f"Error: {message}"
 
-    if original_spool.get("kimi_protocol") != "code-2":
-        return "Error: Legacy Kimi 1.x sessions cannot resume in Kimi Code 2.x; start a fresh spin."
     if not session_id:
         return "Error: Kimi Code session id is unavailable; start a fresh spin."
     model = original_spool.get("model")
@@ -11415,6 +11414,8 @@ def _kimi_respin_sync(
     if model_error:
         return model_error
     kimi_binary = _kimi_binary()
+    if kimi_binary is None:
+        return "Error: Kimi Code CLI 'kimi' was not found on PATH"
 
     research_target = original_spool.get("research_target")
 
@@ -12195,7 +12196,9 @@ def _doctor_harness_check(
     lines = []
     detected = {}
     for harness in ("claude-code", "codex", "gemini", "kimi"):
-        command = _kimi_binary() if harness == "kimi" else HARNESS_COMMANDS[harness]
+        command = HARNESS_COMMANDS[harness]
+        if harness == "kimi":
+            command = _kimi_binary() or command
         path, version = _probe_command(command)
         if path:
             detected[harness] = {"command": command, "path": path, "version": version}

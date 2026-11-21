@@ -5809,19 +5809,23 @@ class TestKimiHarness:
         assert spool["execution_cwd"] == str(worktree.resolve())
         assert spool["filesystem_boundary"] == original_spool["filesystem_boundary"]
 
-    def test_kimi_legacy_respin_refuses(self, tmp_path):
-        with patch("spindle._try_reserve_slot_and_create") as reserve:
+    def test_kimi_legacy_respin_refuses_without_bwrap(self, tmp_path):
+        with (
+            patch("spindle._try_reserve_slot_and_create") as reserve,
+            patch("spindle._kimi_bwrap_binary", return_value=None) as bwrap,
+        ):
             result = _kimi_respin_sync(
                 "old-uuid",
                 "Continue",
                 {
                     "working_dir": str(tmp_path),
                     "model": "moonshot-ai/kimi-k3",
-                    "permission": "full",
+                    "permission": "careful",
                 },
             )
         assert "Legacy Kimi 1.x sessions cannot resume" in result
         reserve.assert_not_called()
+        bwrap.assert_not_called()
 
     @pytest.mark.parametrize("substituted_path", ["work", "state"])
     def test_kimi_respin_refuses_symlink_substitution(self, tmp_path, substituted_path):

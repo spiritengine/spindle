@@ -544,3 +544,58 @@ while True:
         assert live.poll() is None
         assert live_lock.read_bytes() == live_content
         assert host.read_bytes() == host_content
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["spin", "respin"])
+def test_kimi_missing_binary_reports_not_found_before_mount_check(tmp_path, monkeypatch, kimi_box_files, resume):
+    work, _, env, _ = kimi_box_files
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path / "missing-bin"))
+    monkeypatch.setattr(spindle, "_kimi_bwrap_binary", lambda _: "/usr/bin/bwrap")
+    monkeypatch.setattr(spindle, "_kimi_validate_model", lambda *args: None)
+
+    if resume:
+        result = spindle._kimi_respin_sync(
+            "test-session",
+            "Test",
+            {"working_dir": str(work), "kimi_protocol": "code-2", "model": spindle.KIMI_DEFAULT_MODEL, "env": env},
+        )
+    else:
+        result = spindle._kimi_spin_sync("Test", str(work), None, None, None, None, env, base_branch="main")
+
+    assert result == "Error: Kimi Code CLI 'kimi' was not found on PATH"
+
+
+@pytest.mark.parametrize("info", [{}, []], ids=["missing-pid", "not-object"])
+def test_kimi_relay_reports_bad_bwrap_info_and_kills_box(kimi_box_files, monkeypatch, info):
+    import subprocess
+    import sys
+
+    from spindle import kimi_box
+
+    work, state, _, _ = kimi_box_files
+    pid_file = work / "pid"
+    gate_marker = work / "gate-opened"
+    wrapper = work / "fake-bwrap"
+    wrapper.write_text(f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+Path({str(pid_file)!r}).write_text(str(os.getpid()))
+with os.fdopen(int(sys.argv[sys.argv.index("--info-fd") + 1]), "w") as output:
+    output.write({json.dumps(info)!r})
+if sys.stdin.readline():
+    Path({str(gate_marker)!r}).touch()
+""")
+    wrapper.chmod(0o700)
+    monkeypatch.delenv("SPINDLE_PROVIDER_CONTROL_FD", raising=False)
+    result = subprocess.run(
+        [sys.executable, "-I", kimi_box.__file__, str(state), str(wrapper), "--", "/bin/true"],
+        capture_output=True,
+        text=True,
+        timeout=6,
+    )
+    assert result.returncode == 1
+    assert result.stderr.strip() == "Kimi box: bwrap's info output was not understood"
+    assert not gate_marker.exists()
+    assert not Path(f"/proc/{pid_file.read_text()}").exists()

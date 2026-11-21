@@ -258,7 +258,12 @@ def _run(state: Path, command: list[str]) -> int:
             if data:
                 # The PID 1 gate execs Kimi only after an explicit release.
                 # EOF on relay death cannot let an unregistered box run.
-                box_pid = json.loads(data)["child-pid"]
+                try:
+                    box_pid = json.loads(data)["child-pid"]
+                    if type(box_pid) is not int or not 0 < box_pid < 2**31:
+                        raise ValueError("invalid child PID")
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError("bwrap's info output was not understood") from exc
                 pidfd = os.pidfd_open(box_pid)
                 stack.callback(os.close, pidfd)
                 # Record both identities durably before Kimi can take a lock.
