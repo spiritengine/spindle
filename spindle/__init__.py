@@ -5038,7 +5038,11 @@ def _spawn_detached(
     # settlement of the new owner.
     _get_owner_exit_path(spool_id).unlink(missing_ok=True)
 
+    spool = _read_spool(spool_id) or {}
     process_env = _process_env(env)
+    # Filter after the final merge, including file edits since Kimi preflight.
+    if spool.get("harness") == "kimi" and (spool.get("filesystem_boundary") or {}).get("kind") == "bwrap":
+        process_env = _kimi_contained_spawn_env(process_env)
     executable = str(cmd[0]) if cmd else ""
     resolved_executable = (
         executable if os.path.isabs(executable) else shutil.which(executable, path=process_env.get("PATH"))
@@ -5046,7 +5050,6 @@ def _spawn_detached(
     if not resolved_executable or not os.access(resolved_executable, os.X_OK):
         raise FileNotFoundError(f"executable not found or not runnable: {executable}")
 
-    spool = _read_spool(spool_id) or {}
     episode = spool.get("owner_episode") or {}
     direct_compatibility_launch = not episode
     if direct_compatibility_launch:
@@ -8523,27 +8526,18 @@ _CODEX_RESPIN_SESSION_BINDING = "_codex_respin_source_session_id"
 
 
 def _decode_spindle_env_value(raw: str) -> str:
-    """Decode one systemd-EnvironmentFile-style value without expansion.
-
-    Spindle's env file is data, never a shell script: quotes group whitespace,
-    backslashes quote the following character, and ``$`` remains literal. This
-    covers the syntax used by systemd EnvironmentFile without executing command
-    substitutions or exposing values in a helper process's arguments.
-    """
+    """Decode a single unquoted value or one whole quoted value, without expansion."""
     value = []
-    quote = None
-    i = 0
-    raw = raw.strip()
+    raw = raw.lstrip(" \t\r")
+    quote = raw[0] if raw.startswith(("'", '"')) else None
+    i = int(quote is not None)
+    end = 0
     while i < len(raw):
         char = raw[i]
-        if quote is None and char in {"'", '"'}:
-            quote = char
-            i += 1
-            continue
-        if quote is not None and char == quote:
-            quote = None
-            i += 1
-            continue
+        if char == quote:
+            if raw[i + 1 :].strip(" \t\r"):
+                raise ValueError("extra text after quoted value")
+            return "".join(value)
         if char == "\\" and quote != "'":
             if i + 1 >= len(raw):
                 raise ValueError("trailing backslash")
@@ -8554,46 +8548,87 @@ def _decode_spindle_env_value(raw: str) -> str:
             if quote == '"' and nxt not in {'"', "\\", "$", "`"}:
                 value.append("\\")
             value.append(nxt)
+            end = len(value)
             i += 2
             continue
         value.append(char)
+        if char not in " \t\r":
+            end = len(value)
         i += 1
     if quote is not None:
         raise ValueError("unterminated quote")
-    return "".join(value)
+    return "".join(value[:end])
+
+
+# These two patterns only find the end of a rejected assignment, so its
+# multiline remainder cannot be mistaken for independent assignments.
+_SPINDLE_ENV_QUOTED = re.compile(rb"""[ \t\r]*(?:'[^']*(?:'|\Z)|"(?:[^"\\]|\\[\s\S])*(?:"|\\?\Z))""")
+_SPINDLE_ENV_UNQUOTED = re.compile(rb"(?:[^\\\n]|\\[\s\S])*\\?")
+_SPINDLE_ENV_READ_LOCK = threading.Lock()
+_SPINDLE_ENV_LAST_READ: dict[Path, tuple] = {}
 
 
 def _load_spindle_env_file(path: Optional[Path] = None) -> Dict[str, str]:
-    """Read launch variables from ``SPINDLE_ENV_FILE`` without logging values.
+    """Read the optional UTF-8 env file without logging values.
 
-    Missing files are intentionally quiet, matching the current systemd unit's
-    optional ``EnvironmentFile=-...``. Invalid assignments are ignored with a
-    path and line number only; diagnostics never include the assignment text.
-    Later duplicate assignments win, as they do in systemd.
+    Accept LF or CRLF lines with one NAME=value assignment, blank lines, and
+    whole-line # or ; comments. Values are unquoted (interior quotes literal)
+    or enclosed in one pair of single or double quotes. Unquoted backslashes
+    escape the next character. Single quotes preserve backslashes and double
+    quotes only unescape backslash, double quote, dollar, and backtick.
+    There is no expansion. Later assignments win. Unsupported or malformed
+    assignments are skipped, with line-number warnings once per file version.
     """
     env_path = path or SPINDLE_ENV_FILE
-    try:
-        lines = env_path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return {}
-    except (OSError, UnicodeError) as exc:
-        logger.warning("spindle: could not read environment file %s: %s", env_path, exc)
-        return {}
+    with _SPINDLE_ENV_READ_LOCK:
+        try:
+            with env_path.open("rb") as stream:
+                data = stream.read()
+                stat = os.fstat(stream.fileno())
+        except FileNotFoundError:
+            _SPINDLE_ENV_LAST_READ.pop(env_path, None)
+            return {}
+        except OSError as exc:
+            version = (exc.errno,)
+            if _SPINDLE_ENV_LAST_READ.get(env_path) != version:
+                logger.warning("spindle: could not read environment file %s", env_path)
+            _SPINDLE_ENV_LAST_READ[env_path] = version
+            return {}
+        version = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        warn = _SPINDLE_ENV_LAST_READ.get(env_path) != version
+        _SPINDLE_ENV_LAST_READ[env_path] = version
 
     loaded: Dict[str, str] = {}
-    for line_number, line in enumerate(lines, 1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", ";")):
-            continue
-        name, separator, raw_value = line.partition("=")
-        name = name.strip()
-        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            logger.warning("spindle: ignored invalid assignment in %s at line %d", env_path, line_number)
+    data = data.replace(b"\r\n", b"\n")
+    offset = skip_until = 0
+    for line_number, raw_line in enumerate(data.split(b"\n"), 1):
+        start, offset = offset, offset + len(raw_line) + 1
+        if start < skip_until:
             continue
         try:
-            loaded[name] = _decode_spindle_env_value(raw_value)
+            line = raw_line.decode("utf-8")
+            if "\x00" in line or "\ufeff" in line:
+                raise ValueError("invalid character")
+            stripped = line.strip(" \t\r")
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            name, separator, raw_value = line.partition("=")
+            name = name.strip(" \t\r")
+            if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                raise ValueError("invalid assignment")
+            try:
+                loaded[name] = _decode_spindle_env_value(raw_value)
+            except ValueError:
+                pos = start + raw_line.index(b"=") + 1
+                while piece := _SPINDLE_ENV_QUOTED.match(data, pos):
+                    pos = piece.end()
+                skip_until = _SPINDLE_ENV_UNQUOTED.match(data, pos).end()
+                raise
         except ValueError:
-            logger.warning("spindle: ignored invalid value in %s at line %d", env_path, line_number)
+            if warn:
+                logger.warning(
+                    "spindle: ignored invalid or unsupported assignment in %s at line %d", env_path, line_number
+                )
     return loaded
 
 
@@ -10554,9 +10589,9 @@ def _kimi_bwrap_binary(process_env: Dict[str, str]) -> Optional[str]:
     return resolved
 
 
-def _kimi_contained_spawn_env(env: Optional[Dict[str, str]]) -> Dict[str, str]:
+def _kimi_contained_spawn_env(env: Dict[str, str]) -> Dict[str, str]:
     """Neutralize environment hooks that execute before bwrap creates its namespace."""
-    sanitized = dict(env or {})
+    sanitized = dict(env)
     unsafe_exact = {
         "BASHOPTS",
         "BASH_ENV",
@@ -10568,7 +10603,7 @@ def _kimi_contained_spawn_env(env: Optional[Dict[str, str]]) -> Dict[str, str]:
         "PS4",
         "SHELLOPTS",
     }
-    for key in {*os.environ, *sanitized}:
+    for key in sanitized:
         if key in unsafe_exact or key.startswith(("LD_", "DYLD_", "BASH_FUNC_")):
             sanitized[key] = ""
     return sanitized
@@ -11242,8 +11277,7 @@ Your task:
         "harness": "kimi",
     }
 
-    launch_env = _kimi_contained_spawn_env(env) if use_bwrap else env
-    startup_error = _start_spool_process(spool, kimi_cmd, cwd, launch_env)
+    startup_error = _start_spool_process(spool, kimi_cmd, cwd, env)
     if startup_error:
         return startup_error
 
@@ -11434,9 +11468,7 @@ def _kimi_respin_sync(
         "harness": "kimi",
     }
 
-    original_env = original_spool.get("env")
-    launch_env = _kimi_contained_spawn_env(original_env) if use_bwrap else original_env
-    startup_error = _start_spool_process(spool, kimi_cmd, execution_cwd, launch_env)
+    startup_error = _start_spool_process(spool, kimi_cmd, execution_cwd, original_spool.get("env"))
     if startup_error:
         return startup_error
 

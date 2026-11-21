@@ -721,10 +721,10 @@ All fields are optional except that the file must parse as a JSON object:
 element are resolved fresh at spawn time (so rotated secrets take effect on
 respin):
 
-1. Spindle reads `$SPINDLE_HOME/env` (default `~/.spindle/env`) as an optional
-   systemd-EnvironmentFile-style list of `NAME=value` assignments. Values from
-   this file override variables inherited by the Spindle process, matching the
-   historical systemd service. An explicit per-spin `env` assignment overrides
+1. Spindle reads the optional `$SPINDLE_HOME/env` (default `~/.spindle/env`)
+   using the format below. File values override variables inherited by the
+   Spindle process, matching the historical systemd service. An explicit
+   per-spin `env` assignment overrides
    the same final child variable after profile resolution; it is persisted in
    the spool record, so it is not a `${VAR}` template source for profile secrets.
 2. `${ENV_VAR}` is expanded from that combined environment. If a referenced
@@ -738,6 +738,20 @@ respin):
 The same env file is added only to the in-memory child-process environment for
 all built-in harnesses, including Gemini's `GEMINI_API_KEY`, and on respin. Its
 values are not written to spool records or emitted by Spindle.
+
+The env file accepts UTF-8 `NAME=value` assignments, one per line (LF or CRLF).
+Blank lines and whole-line comments starting with `#` or `;` are ignored.
+Names use ASCII letters, digits, and underscores, with no leading digit.
+Spaces, tabs, and carriage returns around names and values are trimmed unless
+quoted or escaped. Unquoted values keep interior quotes and spaces literally,
+and a backslash escapes the next character. A value starting with a quote
+must be enclosed in a single matching pair. Single quotes preserve backslashes
+literally. Double quotes unescape only backslash, double quote, dollar sign,
+and backtick. Values are never expanded or executed. The last valid assignment
+for a name wins. Spindle skips multiline quotes, backslash continuations,
+adjacent quoted pieces, and invalid lines, including invalid UTF-8, NUL, and
+byte order marks. Warnings identify the file and line number once per file
+version.
 
 See [examples/profiles/anthropic-compatible/](examples/profiles/anthropic-compatible/)
 for a worked example and the full schema reference.
