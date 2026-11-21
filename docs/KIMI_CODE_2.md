@@ -6,6 +6,17 @@ through this harness: its Moonshot prepaid account is distinct from Kimi Pro,
 and keeping automatic fallback would hide which account and model actually ran.
 Legacy spools remain readable; legacy sessions require a fresh spin.
 
+## Testing with Kimi login state
+
+**Never copy Kimi login state.** Refresh rotates the token. A refresh in an
+isolated copy invalidates the token still stored in the original directory.
+That happened during the initial migration probes, and Patrick's original login
+now needs to be renewed. After `~/.kimi-code/bin/kimi login`, run live checks
+one at a time against the real state directory. For offline tests, create a
+credential-free scratch directory from scratch and use captured output, stub
+processes, or a private network namespace. The follow-up fixes used no live
+Kimi calls.
+
 ## Observed CLI behavior
 
 `~/.kimi-code/bin/kimi --help`, `provider --help`, `session --help`, the installed
@@ -35,7 +46,10 @@ also describe the protocol.
   OAuth state. The legacy `KIMI_SHARE_DIR`/`KIMI_CONFIG_FILE` controls are not used
   by this integration. Shards require an absolute Code state override.
 - The installer binary is preferred even when absent from PATH; otherwise `kimi`
-  is resolved on PATH. A version preflight rejects anything other than CLI 2.x.
+  is resolved on PATH. The local version probe caches its result by resolved
+  executable path, file size, and nanosecond mtime. The Spindle store keeps
+  the cache across standalone CLI invocations. A probe gets up to 20 seconds
+  and reports timeouts separately from incompatible versions.
 
 ## Subscription alias results
 
@@ -46,7 +60,7 @@ not merely models listed in a configuration file. An authenticated live GET of
 Provider-side physical model
 identity is not independently attested; IDs are those explicitly sent by Code.
 
-Alias: default, code, latest, thinking
+Alias: code
 Model: kimi-code/kimi-for-coding (K2.8 Preview)
 Answered: yes
 
@@ -58,7 +72,7 @@ Alias: k3-256k
 Model: kimi-code/k3-256k
 Answered: yes
 
-Alias: k3.1, k3.1-pro
+Alias: default, latest, thinking, k3.1, k3.1-pro
 Model: kimi-code/k3.1-pro
 Answered: yes
 
@@ -67,7 +81,7 @@ Model: kimi-code/k3.1-pro-highspeed
 Answered: yes; first direct CLI probe exceeded 50 seconds, harness retry answered
 
 Alias: k2.7-code-highspeed
-Model: kimi-code/kimi-for-coding-highspeed (K2.7 Code Highspeed)
+Model: kimi-code/kimi-for-coding-highspeed (K2.7 Code Highspeed when tested, unversioned and subject to server re-pointing)
 Answered: yes
 
 Alias: k2.6
@@ -79,9 +93,9 @@ Model: none registered on this subscription
 Answered: not attempted; explicit pre-launch error, no substitution
 
 Full `kimi-code/` model IDs are accepted only from the six verified catalog IDs,
-when bound to the matching ID on this subscription provider. Full `moonshot-ai/` IDs are refused. Generic `code`,
-`latest`, and `thinking` now explicitly mean the subscription default K2.8
-Preview; versioned aliases never silently become K2.8.
+when bound to the matching ID on this subscription provider. Full `moonshot-ai/` IDs are refused. The Spindle default, `latest`, and `thinking` preserve their K3.1 Pro meaning.
+The generic `code` alias intentionally selects K2.8 Preview because the
+subscription lacks standard K2.7 Code. The versioned `k2.7-code` alias fails.
 
 The endpoint also accepted a deliberately nonexistent model ID and echoed it as
 `response.model`. That probe is not evidence of another supported model: it
@@ -99,14 +113,14 @@ Mill's assumption that Kimi cannot run shell commands is false for this harness.
 Mill can still collect a JSON yield block from the clean final answer; changing
 Mill's own routing is outside this shard.
 
-All profiles retain the existing Kimi bwrap policy. Configured deny rules still
-apply within the CLI, but Spindle does not claim classifier-vetted careful mode.
+Kimi applies its configured deny rules in auto mode. Spindle enforces the
+following filesystem limits through bwrap.
 
-- Default / careful / readonly / manual: cwd and Code state writable. Readonly
+- Default / careful / readonly / manual: cwd and the six persistent data paths listed below writable. Readonly
   and manual are compatibility labels, not enforced read-only tool policies.
 - Research: the same box plus the explicit file/directory output target. A site
   target does not add a filesystem mount. Research target validation still runs.
-- Shard / careful+shard: shard worktree and Code state writable. External Git
+- Shard / careful+shard: shard worktree and the six persistent data paths writable. External Git
   metadata stays read-only; changes are left uncommitted for the caller.
 - Research+shard: shard boundary plus the explicit research output target.
 - Full without shard intent: uncontained.
@@ -114,27 +128,76 @@ apply within the CLI, but Spindle does not claim classifier-vetted careful mode.
 - Auto / auto+shard: rejected as Claude-only Spindle profiles, despite Code's
   different, internal use of the word auto.
 
-The box keeps the host root read-only, isolates PID/IPC/UTS and terminal session,
-provides private `/tmp` and `/run`, and shares network access. Localhost and
-abstract Unix sockets remain reachable. Dynamic-loader/shell startup hooks are
-neutralized before the wrapper. Bubblewrap absence fails contained launches.
-Respin preserves cwd, model, timeout, permission, environment, research target,
-and the recorded write set; changed or widened paths fail validation. Existing
-owner timeout/drop cleanup still governs the whole process and descendants.
+The contained host write set under `KIMI_CODE_HOME` is limited to:
 
-## Live verification
+- `sessions/` persists conversations, tasks, and session metadata for resumption.
+- `locks/` coordinates access to sessions across Kimi processes.
+- `credentials/` lets the CLI atomically replace the real OAuth token on refresh.
+- `oauth/` carries the shared OAuth refresh locks.
+- `logs/` holds diagnostic logs.
+- `session_index.jsonl` records the session ID, directory, and working directory.
 
-The first direct CLI attempt could read login/config but could not write
-`~/.kimi-code` under this shard's outer sandbox. Probes therefore used a private
-0700 temporary Code state directory with copies of the existing config/login
-files. No credentials were printed or committed; the real config was unchanged.
-`KIMI_CODE_HOME` is the supported override, not a bypass of the outer sandbox.
+The state root is a private tmpfs. Existing `bin/`, `config.toml`, hooks,
+plugins, skills, MCP declarations, and other static state are rebound read-only.
+A credential-free trace showed that the CLI atomically renames a new
+`projects.json` during startup. Spindle seeds the private catalog with existing
+workspace metadata and lets Kimi replace it and use its project write lock
+there. Cache, telemetry, and fresh bootstrap files also stay private. Host
+`device_id` and existing region markers remain available read-only. Binary
+updates and model catalog refreshes are disabled for spins and respins. Install
+helper binaries such as ripgrep separately if Kimi needs them. The launch
+rejects project or research mounts overlapping the configured state or default
+Kimi installation, and rejects symlinks for the six state mounts.
+
+The box also isolates host PID, IPC, and UTS namespaces, gives each run private
+`/tmp` and `/run`, and shares the network. Localhost and abstract Unix sockets
+remain reachable. Respin checks the recorded project and output paths for changes
+and narrows previous Code 2.x whole-state mounts to the six entries above.
+
+Each contained run gets its own hostname. Kimi treats locks with a different
+hostname as occupied, which prevents box-local PIDs from being mistaken for
+live or dead host processes. The relay holds a pidfd for the CLI and delivers
+SIGTERM on timeout, drop, or owner socket closure. When an owner dies, the
+watchdog gives the relay a bounded window to finish before sweeping descendants.
+Kimi removes its own session lock during normal termination. If the CLI is
+killed before it can release the lock, the relay waits for process exit and
+empties only the matching lock inode, allowing Kimi to reclaim it on the next
+launch. A newer lock published at the same name has a different inode and
+remains untouched. Ambiguous PID 2 locks left by the old wrapper are outside
+the relay's ownership and must be checked separately. Kimi also uses the
+namespace hostname in its OAuth device-name header. Existing device IDs remain
+unchanged. Subscription refresh with this boundary needs a live check after
+login is restored.
+[Upstream session-lock implementation](https://github.com/MoonshotAI/kimi-code/blob/83e4dde93453dd22e89da03d2c96d84999e7d0c2/packages/agent-core-v2/src/persistence/backends/node-fs/sessionLockService.ts)
+
+## Follow-up verification
+
+The real 2.7.0 CLI ran in a credential-free scratch directory and private network
+namespace with a local connection-refused endpoint. The old wrapper left a PID
+2 lock after group SIGTERM. The new wrapper removed the lock after timeout and
+drop on both a first spin and a respin, and after an owner SIGKILL during respin.
+The same session locked successfully after the owner died. A separate CLI
+SIGKILL left an empty lock inode, which the next respin reclaimed. A boxed
+respin also refused an occupied session held by a live Kimi in the host PID
+namespace and preserved that lock byte for byte.
+
+On natural failures, Spindle displays the latest retry cause when the CLI
+reports only a generic failed turn. The auth fixture uses the reviewer's
+captured `turn.step.retrying` events. The 429 fixture uses the retry event
+shape and status field from the CLI source.
+[Upstream print renderer](https://github.com/MoonshotAI/kimi-code/blob/83e4dde93453dd22e89da03d2c96d84999e7d0c2/apps/kimi-code/src/cli/prompt-render.ts)
+
+## Initial live evidence
+
+These observations predate the containment and alias follow-up. The live probes
+used a copy of login state, which invalidated the original refresh token.
+The testing rule above supersedes that procedure.
 
 A separate temporary Spindle store loaded this worktree's code directly. No
 running service was restarted, reloaded, or used to host the changed harness.
 Each launched spool was waited to terminal status.
 
-- Default spin: completed, 30 brick uses, 1,059 characters.
+- K2.8 Preview spin (then the harness default): completed, 30 brick uses, 1,059 characters.
 - Five other model spins: each completed and answered `ready` (five characters).
 - Respin: same session ID, recovered `BRICK-ORCHID` from the first turn.
 - Unknown model: `kimi-code/does-not-exist` rejected before reserving a slot.
@@ -146,49 +209,8 @@ Each launched spool was waited to terminal status.
   token produced a terminal error spool despite nonempty stdout (`system.version`).
   No real credentials or real config were changed for this failure test.
 
-Unit tests additionally cover provider 429/auth/unknown-model failures with
-nonempty stdout and partial answers, missing completion evidence, configuration
-identity checks, binary versions, and long Unicode text. Existing namespace
-boundary/termination tests exercise the unchanged bwrap cleanup behavior.
-
-The first full run reached all 3,083 tests: 3,079 passed and four Codex sandbox
-probes failed. Its final summary was interrupted by the known production-store
-snapshot guard. Each of those four probes also fails on an unchanged HEAD
-checkout with `app-server socket directory must be a user-owned directory with
-mode 0700`. The final full-suite run uses the documented empty-store mask.
-
-Independent Sonnet review of the complete diff found no code defects. Its second
-round ran the 21 new tests and a wider Kimi/convergence selection. One stale
-phrase in the MCP tool description was corrected to name the six catalog IDs.
-Review triage is retained in SKEIN. The final focused run passed 147 tests
-covering Kimi, launch-failure handling, and timeout replay. Ruff lint and format
-checks passed. Shared launch tests mock the binary preflight so CI does not
-require a Kimi installation.
-
-Final independent review: CLEAN. The reviewer also ran 116 Kimi-related tests
-with a throwaway empty HOME; all passed, confirming no installed Kimi CLI or
-local config is needed by the unit tests. Review records: SKEIN
-finding-20261121-feim and finding-20261121-2jzq; final closure is
-finding-20261121-q395. Disposable copied OAuth credentials were removed after live probes;
-only result metadata and spool captures remain in the temporary evidence store.
-
-Final full suite (including namespace tests): **3,085 passed, 4 failed**, 663.83
-seconds. Ran `python -m pytest tests/ -p no:cacheprovider -q --tb=short -ra`
-inside the bwrap wrapper documented in CONTRIBUTING.md, masking the live spool
-store. The four failures are the unchanged-base Codex environment probes above;
-no Kimi failures or additional suite failures occurred. The final test-only
-preflight-mocking changes were separately covered by the 147-test focused run
-and the independent 116-test empty-HOME run.
-
-Files changed: `spindle/__init__.py`, `spindle/owner_episode_convergence.py`,
-`tests/test_spindle.py`, `tests/test_kimi_code.py`, `README.md`,
-`docs/MULTI_HARNESS_GUIDE.md`, and this report. Profile API-key resolution was
-not changed. No merge, service reload, or service restart was performed.
-
-Limits: the live Code runs used temporary state because the outer shard sandbox
-cannot write the real login directory. Production-service launch was therefore
-not exercised. A live invalid-credential failure was verified; 429 failure
-classification was exercised with protocol fixtures rather than deliberately
-exhausting a subscription. Backend model weights are not attested by an API
-which accepts and echoes arbitrary IDs; the supported six have authenticated
-catalog evidence plus successful inference under their explicit IDs.
+The first implementation's independent review was superseded by triage
+finding-20261121-3otu, which found the write boundary and lock defects fixed in
+the follow-up. The initial full suite finished with 3,085 passing tests and four
+Codex sandbox probes failing in this environment. Those four failures also
+reproduced on the unchanged base.

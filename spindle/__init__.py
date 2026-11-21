@@ -118,6 +118,7 @@ from .namespace_owner import (  # noqa: E402
     ProcessIdentity,
     ReconciliationResult,
     _atomic_json_create,
+    _atomic_json_write,
     _birth_token,
     _DurablePublicationCleanupError,
     _fsync_directory_after_publication,
@@ -5489,7 +5490,7 @@ async def spin(
                for Codex: "astra" (gpt-6.2-astra), "sol" (gpt-6.2-sol, default), "terra" (gpt-6.1-terra), "luna" (gpt-6-luna), "reserve", or a full model name;
                for Gemini: "carbon", "neon", "hydrogen", "argon", "pro" (3.1 Pro Preview, default), "flash"/"video" (3.8 Flash), or full model names;
                native video input uses @clip.mp4 in the prompt with the clip in working_dir;
-               for Kimi Code 2.x: "code"/"latest"/"thinking" (K2.8 Preview; default), "k3", "k3-256k", "k3.1"/"k3.1-pro", "highspeed"/"k3.1-pro-highspeed", "k2.7-code-highspeed", or the six full kimi-code/ catalog IDs. k2.6/k2.7-code are unavailable and fail at launch.
+               for Kimi Code 2.x: "k3.1"/"k3.1-pro"/"latest"/"thinking" (K3.1 Pro; default), "code" (K2.8 Preview), "k3", "k3-256k", "highspeed"/"k3.1-pro-highspeed", "k2.7-code-highspeed", or the six full kimi-code/ catalog IDs. k2.6/k2.7-code are unavailable and fail at launch.
                Use spin_harnesses() to see all available models.
         timeout: Kill spool after this many seconds (default: no timeout).
                  Exception: spools tagged with a review marker ("review", "fell-r1"
@@ -10327,11 +10328,11 @@ GEMINI_MODEL_ALIASES = {
 
 # Kimi Code 2.x subscription catalog, verified with CLI 2.7.0 on 2026-11-20.
 # Explicit version aliases never fall back to a different model.
-KIMI_DEFAULT_MODEL = "kimi-code/kimi-for-coding"
+KIMI_DEFAULT_MODEL = "kimi-code/k3.1-pro"
 KIMI_MODEL_ALIASES = {
     "latest": KIMI_DEFAULT_MODEL,
     "thinking": KIMI_DEFAULT_MODEL,
-    "code": KIMI_DEFAULT_MODEL,
+    "code": "kimi-code/kimi-for-coding",
     "k3": "kimi-code/k3",
     "k3-256k": "kimi-code/k3-256k",
     "k3.1": "kimi-code/k3.1-pro",
@@ -10349,14 +10350,64 @@ def _kimi_binary() -> str:
     return str(installed) if installed.is_file() else (shutil.which("kimi") or "kimi")
 
 
+_KIMI_VERSION_TIMEOUT = 20
+
+
+def _kimi_run_version(binary: str) -> tuple[int, str]:
+    result = subprocess.run(
+        [binary, "--version"],
+        capture_output=True,
+        text=True,
+        timeout=_KIMI_VERSION_TIMEOUT,
+        env=_process_env(_kimi_spawn_env(None, False)),
+    )
+    return result.returncode, result.stdout.strip()
+
+
+def _kimi_probe_version(binary: str, size: int, mtime_ns: int) -> tuple[int, str]:
+    # Mill can call Spindle in a new CLI process for each spin. Share the cache
+    # through the store, and serialize first probes for the same executable.
+    key = hashlib.sha256(os.fsencode(binary)).hexdigest()
+    cache = SPINDLE_DIR / ".kimi-versions" / f"{key}.json"
+    revision = {"path": binary, "size": size, "mtime_ns": mtime_ns}
+    try:
+        cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = cache.with_suffix(".lock").open("a")
+    except OSError:
+        return _kimi_run_version(binary)
+    with lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            saved = json.loads(cache.read_text())
+            if isinstance(saved, dict) and saved.get("revision") == revision and isinstance(saved.get("version"), str):
+                return 0, saved["version"]
+        except (OSError, ValueError, RecursionError):
+            pass
+        code, version = _kimi_run_version(binary)
+        if code == 0:
+            try:
+                _atomic_json_write(cache, {"revision": revision, "version": version})
+            except OSError:
+                pass
+        return code, version
+
+
 def _kimi_binary_error(binary: str) -> Optional[str]:
     """Fail before inference if PATH resolves an old or unrelated CLI."""
     try:
-        result = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"Error: Cannot run Kimi Code CLI at {binary}: {exc}. Install Kimi Code 2.x."
-    version = result.stdout.strip()
-    if result.returncode != 0 or not re.fullmatch(r"(?:kimi(?:-code)? )?2\.\d+\.\d+(?:[-+][\w.-]+)?", version):
+        executable = binary if Path(binary).is_absolute() else shutil.which(binary)
+        if executable is None:
+            return f"Error: Kimi Code CLI {binary!r} was not found on PATH"
+        path = Path(executable).resolve(strict=True)
+        metadata = path.stat()
+        code, version = _kimi_probe_version(str(path), metadata.st_size, metadata.st_mtime_ns)
+    except subprocess.TimeoutExpired:
+        return f"Error: Kimi Code version check timed out after {_KIMI_VERSION_TIMEOUT}s: {binary} --version"
+    except OSError as exc:
+        return f"Error: Cannot run Kimi Code CLI at {binary}: {exc}"
+    if code != 0:
+        return f"Error: {binary} --version exited with status {code} (reported {version!r})"
+    if not re.fullmatch(r"(?:kimi(?:-code)? )?2\.\d+\.\d+(?:[-+][\w.-]+)?", version):
         return f"Error: {binary} is not Kimi Code CLI 2.x (reported {version!r}); install Kimi Code 2.x."
     return None
 
@@ -10458,6 +10509,21 @@ def _kimi_contained_spawn_env(env: Optional[Dict[str, str]]) -> Dict[str, str]:
     return sanitized
 
 
+def _kimi_spawn_env(
+    env: Optional[Dict[str, str]],
+    contained: bool,
+) -> Dict[str, str]:
+    # Keep the installed binary/config stable during a spool. Catalog or binary
+    # updates belong to the interactive CLI, using the real state directory.
+    launch_env = _kimi_contained_spawn_env(env) if contained else dict(env or {})
+    launch_env["KIMI_CODE_NO_AUTO_UPDATE"] = "1"
+    launch_env["KIMI_CODE_MODEL_CATALOG_REFRESH_ON_START"] = "0"
+    launch_env["KIMI_CODE_MODEL_CATALOG_REFRESH_INTERVAL_MS"] = "0"
+    if contained:
+        launch_env["KIMI_CODE_SESSION_LOCK"] = "1"
+    return launch_env
+
+
 def _kimi_bwrap_required_message(permission: Optional[str], shard: bool) -> str:
     if permission == "full" and shard:
         return (
@@ -10483,55 +10549,73 @@ def _kimi_share_dir(process_env: Dict[str, str], cwd: str) -> Path:
     return path.resolve()
 
 
+# Prompt mode persists these paths. Root-level atomic writes to projects.json,
+# and regenerable cache/telemetry writes, go to a private tmpfs instead.
+_KIMI_STATE_DIRS = ("sessions", "locks", "credentials", "oauth", "logs")
+_KIMI_STATE_FILES = ("session_index.jsonl",)
+_KIMI_PRIVATE_STATE = {"projects.json", ".projects-write-lock", ".projects-write-lock.lock", "cache", "telemetry"}
+
+
+def _kimi_check_writable_path(path: Path) -> None:
+    if path in {Path("/"), Path("/tmp")} or any(
+        path.is_relative_to(root) for root in ("/dev", "/proc", "/run", "/sys")
+    ):
+        raise ValueError(f"Kimi writable path cannot replace reserved sandbox mount {path}")
+
+
+def _kimi_paths_overlap(first: Path, second: Path) -> bool:
+    return first.is_relative_to(second) or second.is_relative_to(first)
+
+
+def _kimi_check_binary_mount(binary: str, writable_paths: list[str]) -> None:
+    executable = Path(binary).resolve()
+    for path in writable_paths:
+        if _kimi_paths_overlap(Path(path), executable):
+            raise ValueError(f"Kimi writable path overlaps its executable: {path}")
+
+
 def _kimi_boundary_write_paths(
-    permission: Optional[str],
     cwd: str,
     shard_info: Optional[dict],
     research_target_info: Optional[Dict[str, str]],
     process_env: Dict[str, str],
 ) -> list[str]:
-    """Return the host paths Kimi may write through Spindle's bwrap.
-
-    Kimi Code prompt mode uses auto permission. Shared profile names do not
-    narrow its in-box powers. The boundary is the working directory (or shard),
-    an explicit research output target, and the Code data root for sessions,
-    credentials and caches. This preserves the existing Kimi filesystem policy.
-    """
-    paths: list[Path] = []
-    del permission  # Compatibility input; Code prompt mode always uses auto.
-
-    work_path = Path(shard_info["worktree_path"]) if shard_info else Path(cwd)
-    paths.append(work_path)
-    if research_target_info and research_target_info["type"] in {"file", "dir"}:
-        paths.append(Path(_research_writable_path(research_target_info)))
-
+    """Select project/output paths and explicit persistent Kimi data mounts."""
     share_dir = _kimi_share_dir(process_env, cwd)
-    if not share_dir.exists() or not share_dir.is_dir():
-        raise ValueError(
-            f"Kimi state directory {share_dir} does not exist; initialize Kimi Code first "
-            f"or use permission=full without shard intent for an uncontained setup run"
-        )
-    paths.append(share_dir)
+    _kimi_check_writable_path(share_dir)
+    if not share_dir.is_dir():
+        raise ValueError(f"Kimi state directory {share_dir} does not exist; initialize Kimi Code first")
 
-    result: list[str] = []
-    seen: set[str] = set()
-    for candidate in paths:
-        resolved = str(candidate.resolve())
-        if not Path(resolved).exists():
-            raise ValueError(f"Kimi writable path does not exist: {resolved}")
-        resolved_path = Path(resolved)
-        if (
-            resolved_path in {Path("/"), Path("/tmp")}
-            or resolved_path.is_relative_to("/dev")
-            or resolved_path.is_relative_to("/proc")
-            or resolved_path.is_relative_to("/run")
-            or resolved_path.is_relative_to("/sys")
-        ):
-            raise ValueError(f"Kimi writable path cannot replace reserved sandbox mount {resolved}")
-        if resolved not in seen:
-            result.append(resolved)
-            seen.add(resolved)
-    return result
+    paths = [Path(shard_info["worktree_path"] if shard_info else cwd).resolve()]
+    if research_target_info and research_target_info["type"] in {"file", "dir"}:
+        paths.append(Path(_research_writable_path(research_target_info)).resolve())
+
+    # A broader project/output bind would expose the real home through another
+    # path, including the default installation when KIMI_CODE_HOME is overridden.
+    installed_home = (Path.home() / ".kimi-code").resolve()
+    for path in paths:
+        _kimi_check_writable_path(path)
+        if not path.exists():
+            raise ValueError(f"Kimi writable path does not exist: {path}")
+        if any(_kimi_paths_overlap(path, protected) for protected in (share_dir, installed_home)):
+            raise ValueError(f"Kimi workspace or research output overlaps protected state: {path}")
+
+    for name in (*_KIMI_STATE_DIRS, *_KIMI_STATE_FILES):
+        path = share_dir / name
+        if path.is_symlink():
+            raise ValueError(f"Kimi state mount must not be a symlink: {path}")
+        try:
+            if name in _KIMI_STATE_DIRS:
+                path.mkdir(mode=0o700, exist_ok=True)
+            else:
+                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            if name in _KIMI_STATE_DIRS or not path.is_file():
+                raise ValueError(f"Kimi state mount has the wrong file type: {path}") from None
+        except OSError as exc:
+            raise ValueError(f"Cannot prepare Kimi state mount {path}: {exc}") from exc
+        paths.append(path)
+    return list(dict.fromkeys(map(str, paths)))
 
 
 def _kimi_research_target_for_replay(
@@ -10553,12 +10637,15 @@ def _kimi_bwrap_wrap(
     writable_paths: list[str],
     process_env: Dict[str, str],
     bwrap_bin: Optional[str] = None,
+    *,
+    state_dir: Optional[Path] = None,
 ) -> list:
-    """Put the whole Kimi process behind a read-only-root filesystem boundary.
+    """Build the contained Kimi command. Full without shard intent skips this.
 
-    This is deliberately external to Kimi Code: prompt mode auto-approves its
-    tools, while bwrap makes those approvals harmless outside the explicit write
-    set. A private tmpfs prevents `/tmp` from becoming a host-wide escape hatch.
+    The host root is read-only. Only cwd (or the shard), optional file/dir
+    research output, and the selected persistent CLI data paths are writable.
+    The rest of Kimi's home is either read-only or private to this invocation.
+    PID, IPC, UTS, /tmp and /run are private. Network access remains shared.
     """
     resolved_bwrap = bwrap_bin or _kimi_bwrap_binary(process_env)
     if not resolved_bwrap or not Path(resolved_bwrap).is_absolute():
@@ -10597,6 +10684,17 @@ def _kimi_bwrap_wrap(
         for runtime_parent in reversed(runtime_parents):
             command.extend(["--dir", str(runtime_parent)])
         command.extend(["--ro-bind", str(resolver_path), str(resolver_path)])
+    if state_dir is not None:
+        _kimi_check_binary_mount(kimi_cmd[0], writable_paths)
+        command.extend(["--tmpfs", str(state_dir)])
+        try:
+            for entry in sorted(state_dir.iterdir()):
+                if entry.name in _KIMI_PRIVATE_STATE or str(entry) in writable_paths:
+                    continue
+                if entry.is_file() or entry.is_dir():
+                    command.extend(["--ro-bind", str(entry), str(entry)])
+        except OSError as exc:
+            raise ValueError(f"Cannot enumerate Kimi state mounts in {state_dir}: {exc}") from exc
     for path in writable_paths:
         resolved = str(Path(path).resolve())
         if resolved != path or not Path(resolved).exists():
@@ -10612,7 +10710,10 @@ def _kimi_bwrap_wrap(
             cwd,
         ]
     )
-    command.extend(kimi_cmd)
+    command.extend(["--", *kimi_cmd])
+    if state_dir is not None:
+        helper = Path(__file__).resolve().with_name("kimi_box.py")
+        return [sys.executable, "-I", str(helper), str(state_dir), *command]
     return command
 
 
@@ -10925,9 +11026,6 @@ def _kimi_spin_sync(
     if model_error:
         return model_error
     kimi_binary = _kimi_binary()
-    binary_error = _kimi_binary_error(kimi_binary)
-    if binary_error:
-        return binary_error
 
     # Refuse before reserving a slot or creating a worktree. bwrap itself cannot
     # fail open: if it later cannot construct the namespace, Kimi Code never runs.
@@ -10941,13 +11039,17 @@ def _kimi_spin_sync(
             "use an absolute state-directory path"
         )
 
+    existing_shard = _detect_existing_shard(working_dir) if shard else None
     if use_bwrap:
         try:
-            # This preflight catches a missing Kimi state directory before a slot
-            # is reserved. Recompute after shard creation to include its worktree.
-            _kimi_boundary_write_paths(permission, working_dir, None, research_target_info, process_env)
+            # Check the writable set before probing the executable outside the box.
+            preflight_paths = _kimi_boundary_write_paths(working_dir, existing_shard, research_target_info, process_env)
+            _kimi_check_binary_mount(kimi_binary, preflight_paths)
         except ValueError as exc:
             return f"Error: {exc}"
+    binary_error = _kimi_binary_error(kimi_binary)
+    if binary_error:
+        return binary_error
 
     # Generate spool ID and session ID
     spool_id = "kimi-" + str(uuid.uuid4())[:8]
@@ -10971,11 +11073,10 @@ def _kimi_spin_sync(
         return error_msg
 
     cwd = working_dir
-    shard_info = None
+    shard_info = existing_shard
     shard_error = None
     shard_newly_created = False
     if shard:
-        shard_info = _detect_existing_shard(cwd)
         if shard_info is None:
             shard_info, shard_error = _spawn_shard(spool_id, cwd, base_branch=base_branch)
             shard_newly_created = shard_info is not None
@@ -11035,7 +11136,6 @@ Your task:
     if use_bwrap:
         try:
             writable_paths = _kimi_boundary_write_paths(
-                permission,
                 cwd,
                 shard_info,
                 research_target_info,
@@ -11047,6 +11147,7 @@ Your task:
                 writable_paths,
                 process_env,
                 bwrap_bin=bwrap_bin,
+                state_dir=_kimi_share_dir(process_env, cwd),
             )
         except ValueError as exc:
             _record_pre_spawn_failure(
@@ -11104,7 +11205,9 @@ Your task:
         "harness": "kimi",
     }
 
-    launch_env = _kimi_contained_spawn_env(env) if use_bwrap else env
+    launch_env = _kimi_spawn_env(env, use_bwrap)
+    if use_bwrap:
+        launch_env["KIMI_CODE_HOME"] = str(_kimi_share_dir(process_env, cwd))
     startup_error = _start_spool_process(spool, kimi_cmd, cwd, launch_env)
     if startup_error:
         return startup_error
@@ -11158,9 +11261,6 @@ def _kimi_respin_sync(
     if model_error:
         return model_error
     kimi_binary = _kimi_binary()
-    binary_error = _kimi_binary_error(kimi_binary)
-    if binary_error:
-        return binary_error
 
     research_target = original_spool.get("research_target")
 
@@ -11168,7 +11268,6 @@ def _kimi_respin_sync(
         try:
             research_target_info = _kimi_research_target_for_replay(research_target, working_dir)
             computed_paths = _kimi_boundary_write_paths(
-                original_spool.get("permission"),
                 execution_cwd,
                 original_spool.get("shard"),
                 research_target_info,
@@ -11181,6 +11280,14 @@ def _kimi_respin_sync(
             )
             if recorded_paths is not None and not isinstance(recorded_paths, list):
                 return "Error: original Kimi spool has invalid filesystem boundary metadata"
+            state_dir = str(_kimi_share_dir(process_env, execution_cwd))
+            if recorded_paths and recorded_paths[-1] == state_dir:
+                # Code 2 records before selective mounts ended in the whole
+                # state directory. Retain the same project and output paths.
+                recorded_paths = [
+                    *recorded_paths[:-1],
+                    *(str(Path(state_dir) / name) for name in (*_KIMI_STATE_DIRS, *_KIMI_STATE_FILES)),
+                ]
             if recorded_paths is not None and recorded_paths != computed_paths:
                 return (
                     "Error: Kimi boundary paths changed since the original spin; "
@@ -11198,6 +11305,7 @@ def _kimi_respin_sync(
                     "Error: original Kimi spool contains unsupported external readable mounts; "
                     "start a fresh spin with the simplified boundary"
                 )
+            _kimi_check_binary_mount(kimi_binary, computed_paths)
             writable_paths = computed_paths
             readable_rebinds = []
         except ValueError as exc:
@@ -11205,6 +11313,10 @@ def _kimi_respin_sync(
     else:
         writable_paths = []
         readable_rebinds = []
+
+    binary_error = _kimi_binary_error(kimi_binary)
+    if binary_error:
+        return binary_error
 
     # Generate new spool ID
     spool_id = "kimi-" + str(uuid.uuid4())[:8]
@@ -11233,6 +11345,7 @@ def _kimi_respin_sync(
                 writable_paths,
                 process_env,
                 bwrap_bin=bwrap_bin,
+                state_dir=_kimi_share_dir(process_env, execution_cwd),
             )
         except ValueError as exc:
             _record_pre_spawn_failure(spool_id, str(exc))
@@ -11277,7 +11390,9 @@ def _kimi_respin_sync(
     }
 
     original_env = original_spool.get("env")
-    launch_env = _kimi_contained_spawn_env(original_env) if use_bwrap else original_env
+    launch_env = _kimi_spawn_env(original_env, use_bwrap)
+    if use_bwrap:
+        launch_env["KIMI_CODE_HOME"] = str(_kimi_share_dir(process_env, execution_cwd))
     startup_error = _start_spool_process(spool, kimi_cmd, execution_cwd, launch_env)
     if startup_error:
         return startup_error
@@ -13407,7 +13522,7 @@ def main():
     spin_parser.add_argument(
         "--model",
         "-m",
-        help="Model to use (e.g. haiku/sonnet/opus/fable or pinned fable-5.2/opus-5.5/sonnet-5.5/haiku-5.5 for Claude, astra/sol (6.2 default)/terra/luna/reserve for Codex, carbon/neon/hydrogen/argon/pro (default)/flash/video for Gemini, code (K2.8 Preview default)/latest/thinking/k3/k3-256k/k3.1/highspeed/k2.7-code-highspeed for Kimi Code 2.x)",
+        help="Model to use (e.g. haiku/sonnet/opus/fable or pinned fable-5.2/opus-5.5/sonnet-5.5/haiku-5.5 for Claude, astra/sol (6.2 default)/terra/luna/reserve for Codex, carbon/neon/hydrogen/argon/pro (default)/flash/video for Gemini, k3.1 (K3.1 Pro default)/latest/thinking/code (K2.8 Preview)/k3/k3-256k/highspeed/k2.7-code-highspeed for Kimi Code 2.x)",
     )
     spin_parser.add_argument(
         "--harness",

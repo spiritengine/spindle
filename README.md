@@ -579,11 +579,12 @@ Spindle supports multiple AI agent harnesses, allowing you to choose the best to
 - Use `harness="gemini"`
 
 **Kimi Code CLI 2.x** — Kimi Pro subscription via `managed:kimi-code`
-- Default: `code` / `latest` / `thinking` → `kimi-code/kimi-for-coding` (K2.8 Preview).
-- Also: `k3`, `k3-256k`, `k3.1` / `k3.1-pro`, `highspeed` / `k3.1-pro-highspeed`, and `k2.7-code-highspeed`. `k2.6`, `k2.7`, and `k2.7-code` fail explicitly; they are not aliases for a different model.
+- The default, `latest`, `thinking`, `k3.1`, and `k3.1-pro` select `kimi-code/k3.1-pro` (K3.1 Pro). `code` selects K2.8 Preview because the subscription lacks standard K2.7 Code.
+- Also: `k3`, `k3-256k`, `highspeed` / `k3.1-pro-highspeed`, and `k2.7-code-highspeed` (an unversioned provider ID). `k2.6`, `k2.7`, and `k2.7-code` fail explicitly; they are not aliases for a different model.
 - Uses `kimi -p ... --output-format stream-json`. The stored result contains the answer only; failures are errors. `respin` continues the session ID returned by Kimi. Legacy 1.x sessions require a fresh spin.
 - Prompt mode automatically permits shell commands and file operations, subject to configured deny rules. **This is a shell-capable agent**, including when called by Mill. `system_prompt` is prepended as user instructions, not installed as a privileged system message.
-- Shared permission names do not provide classifier-vetted careful mode or enforced read-only tool access. Every launch except `full` without shard intent runs in Spindle's bwrap boundary: working directory and Code state writable, private `/tmp` and `/run`, isolated host processes and IPC, shared network. Research adds its output target; shards substitute their worktree and leave external Git metadata read-only. `full` without a shard is uncontained.
+- Default, `careful`, `readonly`, and `manual` allow writes to the working directory and six Kimi data paths: `sessions/`, `locks/`, `credentials/`, `oauth/`, `logs/`, and `session_index.jsonl`. Kimi's installed binary and user-level config, hooks, plugins, and MCP declarations stay read-only. The workspace catalog and disposable cache use private storage.
+- `research` adds a file or directory output target. `shard`, `careful+shard`, and `full` with shard intent substitute the shard worktree and leave external Git metadata read-only. `research+shard` adds its file or directory target to that boundary. Contained launches use private `/tmp`, `/run`, PID, IPC, and UTS namespaces with a shared network. `full` without a shard runs outside bwrap.
 - State defaults to `~/.kimi-code`; override with `KIMI_CODE_HOME` (absolute with shards). `working_dir` is required and becomes process cwd. Bubblewrap is required for contained launches.
 - Use `harness="kimi"`. See [migration and live evidence](docs/KIMI_CODE_2.md) for aliases, permissions, and verification.
 
@@ -747,7 +748,7 @@ abandonment.
 - `harness` (optional): "claude-code" (default), "codex", "gemini", "kimi", or a lodged profile name (see [Profiles](#profiles))
 - `working_dir` (required): Project directory for every harness
 - `permission` (optional): "readonly" (alias "manual"), "careful" (default, = auto), "full", "shard", "careful+shard", "research", "research+shard", "auto", "auto+shard" (readonly/manual cannot be combined with shard intent; `auto` variants are Claude-only; other names map to harness-specific enforcement, and Kimi accepts them for compatibility but has no "careful" approval mode)
-- `model` (optional): Model to use ("sonnet", "opus", "fable", "haiku" rolling aliases or pinned "fable-5.2", "opus-5.5", "sonnet-5.5", "haiku-5.5" for Claude; "astra", "sol", "terra", "luna", "reserve" for Codex; "carbon", "neon", "hydrogen", "argon", "flash", "pro", "video" for Gemini; "code" (default), "k3.1", "highspeed", "k3", "k3-256k", "latest", "thinking", "k2.7-code-highspeed" for Kimi Code 2.x)
+- `model` (optional): Model to use ("sonnet", "opus", "fable", "haiku" rolling aliases or pinned "fable-5.2", "opus-5.5", "sonnet-5.5", "haiku-5.5" for Claude; "astra", "sol", "terra", "luna", "reserve" for Codex; "carbon", "neon", "hydrogen", "argon", "flash", "pro", "video" for Gemini; "k3.1" (K3.1 Pro default), "latest", "thinking", "code" (K2.8 Preview), "highspeed", "k3", "k3-256k", "k2.7-code-highspeed" for Kimi Code 2.x)
 - `timeout` (optional): Auto-kill after N seconds
 - `wait` (default True): Block for the result; False returns an ID immediately
 - `wait_timeout` (optional): Stop waiting after N seconds without killing the spool; omitted or `0` means no deadline

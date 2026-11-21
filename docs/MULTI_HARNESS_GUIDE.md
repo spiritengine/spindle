@@ -124,12 +124,12 @@ The stored result is the last assistant answer, excluding tool-call preambles, t
 
 **Model aliases:**
 
-- Default / `code` / `latest` / `thinking`: `kimi-code/kimi-for-coding` (K2.8 Preview).
+- Default / `latest` / `thinking` / `k3.1` / `k3.1-pro`: `kimi-code/k3.1-pro`.
+- `code`: `kimi-code/kimi-for-coding` (K2.8 Preview). Standard K2.7 Code is absent from the subscription.
 - `k3`: `kimi-code/k3`.
 - `k3-256k`: `kimi-code/k3-256k`.
-- `k3.1` / `k3.1-pro`: `kimi-code/k3.1-pro`.
 - `highspeed` / `k3.1-pro-highspeed`: `kimi-code/k3.1-pro-highspeed`.
-- `k2.7-code-highspeed`: `kimi-code/kimi-for-coding-highspeed` (K2.7 Code Highspeed).
+- `k2.7-code-highspeed`: `kimi-code/kimi-for-coding-highspeed` (K2.7 Code Highspeed at verification time). The server can re-point this unversioned ID.
 - `k2.6`, `k2.7`, `k2.7-code`: unavailable on this subscription; fail before launch, without substitution.
 
 Full `kimi-code/` IDs must belong to the six verified catalog IDs and be registered with their matching model IDs and `managed:kimi-code` provider in Code's config. Missing, malformed, mismatched, and unknown registrations fail before slot reservation. Old `moonshot-ai/` IDs are refused so this harness cannot silently use the prepaid account. See [migration evidence](KIMI_CODE_2.md).
@@ -417,12 +417,16 @@ passed is stored on the spool record as `sandbox` (alongside the requested `perm
 ### Kimi Filesystem Containment
 
 Kimi Code's `-p` mode auto-approves its tools, so Spindle treats the harness as
-fully autonomous inside an external filesystem box:
+fully autonomous inside an external filesystem box. The six writable host
+data paths under `KIMI_CODE_HOME` are `sessions/`, `locks/`, `credentials/`,
+`oauth/`, `logs/`, and `session_index.jsonl`. The CLI's binary, config, hooks,
+plugins, and MCP declarations stay read-only. Projects and caches that the CLI
+needs to rewrite live in private storage.
 
-- default/shared `careful` input: working directory and Kimi state writable
+- default/shared `careful` input: working directory plus the six Kimi data paths
 - `readonly` / `manual`: same box; these labels do not restrict tools in prompt mode
 - `research`: same box plus the explicit file/directory output target
-- `shard` / `careful+shard`: shard worktree and Kimi state writable; external
+- `shard` / `careful+shard`: shard worktree plus the six Kimi data paths; external
   Git metadata remains read-only, so changes are left for the caller to inspect,
   commit inside the worktree, and then merge with `shard_merge`
 - `full` without shard intent: no bwrap and no filesystem containment
@@ -437,7 +441,9 @@ recovery.
 The shared `careful` string remains an API compatibility input. It is not a
 claim about Kimi's behavior. Each spool records the actual boundary, execution
 directory, and writable paths. `respin` recomputes the narrow write set and
-refuses if a recorded path has been substituted or would widen.
+refuses if a recorded path has been substituted or would widen. Older Code 2.x
+records with a whole-state mount resume with the narrower set. Spindle relays
+termination to the contained CLI so it can release its session lock.
 
 Writable paths may be located beneath `/tmp`, but cannot equal or replace the
 sandbox's reserved mounts (`/`, `/tmp`, `/dev`, `/proc`, `/run`, or `/sys`).

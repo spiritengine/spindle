@@ -4536,6 +4536,13 @@ def test_kimi_bwrap_wrapper_rejects_relative_explicit_binary(tmp_path):
         )
 
 
+def _kimi_state_mounts(state):
+    return [
+        str(state.resolve() / name)
+        for name in ("sessions", "locks", "credentials", "oauth", "logs", "session_index.jsonl")
+    ]
+
+
 class TestKimiHarness:
     """Test Kimi CLI harness implementation."""
 
@@ -4544,7 +4551,7 @@ class TestKimiHarness:
         """Disable model-config validation by default so command-construction tests
         don't depend on the machine's ~/.kimi/config.toml. Validation-specific tests
         re-patch _kimi_registered_models with an explicit set."""
-        fake_home = tmp_path / "default-home"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-default-home"
         (fake_home / ".kimi-code").mkdir(parents=True)
         monkeypatch.setenv("HOME", str(fake_home))
         monkeypatch.setattr(spindle, "_kimi_binary", lambda: "kimi")
@@ -4578,6 +4585,17 @@ class TestKimiHarness:
             result = _kimi_spin_sync("Test", str(tmp_path), model, None, None, None, None)
         assert result.startswith("Error:")
         assert model in result
+        reserve.assert_not_called()
+
+    def test_kimi_executable_in_writable_workspace_is_never_version_probed(self, tmp_path):
+        with (
+            patch("spindle._kimi_binary", return_value=str(tmp_path / "kimi")),
+            patch("spindle._kimi_binary_error") as probe,
+            patch("spindle._try_reserve_slot_and_create") as reserve,
+        ):
+            result = _kimi_spin_sync("Test", str(tmp_path), None, None, None, None, None)
+        assert "writable path overlaps its executable" in result
+        probe.assert_not_called()
         reserve.assert_not_called()
 
     def test_kimi_missing_config_refuses(self, tmp_path):
@@ -4655,7 +4673,7 @@ class TestKimiHarness:
                         env=None,
                     )
 
-        assert captured_cmd[0] == "/usr/bin/bwrap"
+        assert captured_cmd[4] == "/usr/bin/bwrap"
         assert "--ro-bind" in captured_cmd
         assert "--tmpfs" in captured_cmd
         assert "kimi" in captured_cmd
@@ -4672,7 +4690,7 @@ class TestKimiHarness:
     def test_kimi_default_boundary_records_real_write_set(self, tmp_path):
         """Kimi's shared default label compiles to an external filesystem boundary,
         not a claim that kimi-cli itself has a careful approval mode."""
-        fake_home = tmp_path / "home"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
         kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
 
@@ -4694,7 +4712,7 @@ class TestKimiHarness:
         assert spool["filesystem_boundary"] == {
             "kind": "bwrap",
             "root": "read-only",
-            "writable_paths": [str(tmp_path.resolve()), str(kimi_state.resolve())],
+            "writable_paths": [str(tmp_path.resolve()), *_kimi_state_mounts(kimi_state)],
             "readable_rebinds": [],
             "private_tmp": True,
             "private_run": True,
@@ -4704,7 +4722,7 @@ class TestKimiHarness:
         assert spool["execution_cwd"] == str(tmp_path.resolve())
 
     def test_kimi_nonshard_boundary_never_expands_cwd_from_git_metadata(self, tmp_path):
-        fake_home = tmp_path / "home"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
         kimi_state = fake_home / ".kimi-code"
         working_dir = tmp_path / "subdir"
         kimi_state.mkdir(parents=True)
@@ -4715,18 +4733,17 @@ class TestKimiHarness:
             side_effect=AssertionError("non-shard boundary must not inspect Git metadata"),
         ):
             paths = spindle._kimi_boundary_write_paths(
-                "careful",
                 str(working_dir),
                 None,
                 None,
                 {"HOME": str(fake_home)},
             )
 
-        assert paths == [str(working_dir.resolve()), str(kimi_state.resolve())]
+        assert paths == [str(working_dir.resolve()), *_kimi_state_mounts(kimi_state)]
 
     @pytest.mark.parametrize("permission", ["readonly", "manual", "careful"])
     def test_kimi_shared_permission_names_do_not_claim_narrower_box(self, tmp_path, permission):
-        fake_home = tmp_path / "home"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
         kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
         captured_cmd = []
@@ -4754,11 +4771,12 @@ class TestKimiHarness:
         binds = {
             (captured_cmd[i + 1], captured_cmd[i + 2]) for i, token in enumerate(captured_cmd[:-2]) if token == "--bind"
         }
-        assert (str(kimi_state.resolve()), str(kimi_state.resolve())) in binds
+        assert (str(kimi_state.resolve()), str(kimi_state.resolve())) not in binds
+        assert all((path, path) in binds for path in _kimi_state_mounts(kimi_state))
         assert (str(tmp_path.resolve()), str(tmp_path.resolve())) in binds
         assert spool["filesystem_boundary"]["writable_paths"] == [
             str(tmp_path.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
 
     def test_kimi_full_is_explicitly_uncontained(self, tmp_path):
@@ -5045,19 +5063,18 @@ class TestKimiHarness:
         )
         (worktree / "tracked.txt").write_text("changed\n")
 
-        fake_home = tmp_path / "home"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
         kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
         process_env = os.environ.copy()
         process_env["HOME"] = str(fake_home)
         writable_paths = spindle._kimi_boundary_write_paths(
-            "careful",
             str(worktree),
             None,
             None,
             process_env,
         )
-        assert writable_paths == [str(worktree.resolve()), str(kimi_state.resolve())]
+        assert writable_paths == [str(worktree.resolve()), *_kimi_state_mounts(kimi_state)]
 
         command = _kimi_bwrap_wrap(
             ["/bin/sh", "-c", "printf 'contained\\n' > tracked.txt && ! git add tracked.txt"],
@@ -5080,7 +5097,7 @@ class TestKimiHarness:
     def test_kimi_shard_prompt_leaves_changes_uncommitted(self, tmp_path):
         worktree = tmp_path / "worktree"
         worktree.mkdir()
-        fake_home = tmp_path / "home"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
         (fake_home / ".kimi-code").mkdir(parents=True)
         shard_info = {
             "worktree_path": str(worktree),
@@ -5118,7 +5135,7 @@ class TestKimiHarness:
         worktree = tmp_path / "worktree"
         requested_cwd = worktree / "src"
         requested_cwd.mkdir(parents=True)
-        fake_home = tmp_path / "home"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
         kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
         shard_info = {
@@ -5157,7 +5174,7 @@ class TestKimiHarness:
         assert spool["shard"]["worktree_path"] == str(worktree.resolve())
         assert spool["filesystem_boundary"]["writable_paths"] == [
             str(worktree.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
 
     def test_kimi_new_shard_uses_canonical_worktree_path(self, tmp_path):
@@ -5408,7 +5425,7 @@ class TestKimiHarness:
         assert f"Write your final report to exactly {target}" in prompt
 
     def test_kimi_research_adds_output_to_required_writable_working_dir(self, tmp_path):
-        fake_home = tmp_path / "home"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
         kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
         working_dir = tmp_path / "project"
@@ -5443,12 +5460,13 @@ class TestKimiHarness:
             (captured_cmd[i + 1], captured_cmd[i + 2]) for i, token in enumerate(captured_cmd[:-2]) if token == "--bind"
         }
         assert (str(output_dir.resolve()), str(output_dir.resolve())) in binds
-        assert (str(kimi_state.resolve()), str(kimi_state.resolve())) in binds
+        assert (str(kimi_state.resolve()), str(kimi_state.resolve())) not in binds
+        assert all((path, path) in binds for path in _kimi_state_mounts(kimi_state))
         assert (str(working_dir.resolve()), str(working_dir.resolve())) in binds
         assert spool["filesystem_boundary"]["writable_paths"] == [
             str(working_dir.resolve()),
             str(output_dir.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
 
     def test_kimi_unspool_complete(self, tmp_path):
@@ -5584,7 +5602,7 @@ class TestKimiHarness:
         assert "--thinking" not in captured_cmd
 
     def test_kimi_respin_replays_recorded_boundary_and_execution_cwd(self, tmp_path):
-        fake_home = tmp_path / "home"
+        fake_home = tmp_path.parent / f"{tmp_path.name}-home"
         kimi_state = fake_home / ".kimi-code"
         kimi_state.mkdir(parents=True)
         source = tmp_path / "source"
@@ -5648,7 +5666,7 @@ class TestKimiHarness:
             spool = _read_spool(spool_id)
 
         assert captured["cwd"] == str(worktree.resolve())
-        assert captured["cmd"][0] == "/usr/bin/bwrap"
+        assert captured["cmd"][4] == "/usr/bin/bwrap"
         assert captured["cmd"][captured["cmd"].index("--chdir") + 1] == str(worktree.resolve())
         assert captured["env"]["HOME"] == str(fake_home)
         assert captured["env"]["LD_PRELOAD"] == ""
@@ -5656,7 +5674,10 @@ class TestKimiHarness:
         assert captured["env"]["SHELLOPTS"] == ""
         assert captured["env"]["PS4"] == ""
         assert spool["execution_cwd"] == str(worktree.resolve())
-        assert spool["filesystem_boundary"] == original_spool["filesystem_boundary"]
+        assert spool["filesystem_boundary"] == {
+            **original_spool["filesystem_boundary"],
+            "writable_paths": [str(worktree), *_kimi_state_mounts(kimi_state)],
+        }
 
     def test_kimi_legacy_respin_refuses(self, tmp_path):
         with patch("spindle._try_reserve_slot_and_create") as reserve:
@@ -5738,7 +5759,7 @@ class TestKimiHarness:
         original_writable_paths = [
             str(original_worktree.resolve()),
             str(output.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
         original = {
             "id": "kimi-retry-original",
@@ -5794,7 +5815,7 @@ class TestKimiHarness:
         assert retry["filesystem_boundary"]["writable_paths"] == [
             str(retry_worktree.resolve()),
             str(output.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
         assert str(source.resolve()) not in retry["filesystem_boundary"]["writable_paths"]
         assert str(original_worktree.resolve()) not in retry["filesystem_boundary"]["writable_paths"]
@@ -5848,7 +5869,7 @@ class TestKimiHarness:
         assert retry["shard"]["worktree_path"] == str(worktree.resolve())
         assert retry["filesystem_boundary"]["writable_paths"] == [
             str(worktree.resolve()),
-            str(kimi_state.resolve()),
+            *_kimi_state_mounts(kimi_state),
         ]
         assert str(source.resolve()) not in retry["filesystem_boundary"]["writable_paths"]
 
@@ -6356,7 +6377,7 @@ class TestSpawnFailureRecovery:
                                     elif harness == "gemini":
                                         result = spindle._gemini_spin_sync(**common)
                                     else:
-                                        kimi_share_dir = tmp_path / "kimi-state"
+                                        kimi_share_dir = tmp_path.parent / f"{tmp_path.name}-kimi-state"
                                         kimi_share_dir.mkdir()
                                         kimi_common = {
                                             **common,
