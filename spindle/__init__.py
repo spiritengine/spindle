@@ -293,7 +293,7 @@ HARNESS_COMMANDS = {
     "claude-code": "claude",
     "codex": "codex",
     "gemini": "gemini",
-    "kimi": "kimi-cli",
+    "kimi": "kimi",
 }
 
 # HTTP endpoint of the spindle service. Both are env-overridable so a second
@@ -3458,8 +3458,8 @@ def _extract_kimi_result(stdout: str) -> Optional[str]:
     handles both shapes and keeps the last assistant message with real text,
     never role == "tool" lines. The full stream is preserved in the transcript.
 
-    Returns the assistant prose, or None if none was found (caller should fall
-    back to raw stdout as a last resort).
+    Returns assistant prose, or None if no answer was found. Tool-call preambles
+    and session metadata are excluded; raw stdout is never a successful result.
     """
     result_text = None
     for line in stdout.strip().split("\n"):
@@ -3471,7 +3471,7 @@ def _extract_kimi_result(stdout: str) -> Optional[str]:
             continue
         if not isinstance(data, dict):
             continue
-        if data.get("role") != "assistant" or "content" not in data:
+        if data.get("role") != "assistant" or "content" not in data or data.get("tool_calls"):
             continue
         content = data.get("content")
         if isinstance(content, str):
@@ -5462,7 +5462,8 @@ async def spin(
                     code-modifying work (adds isolated git worktree, bypass inside
                     the bwrap-contained shard); "auto"/"auto+shard" are explicit
                     aliases of the careful default.
-                    Kimi accepts the shared names for API compatibility but has
+                    Kimi Code prompt mode can run shell commands and edit files.
+                    It accepts the shared names for API compatibility but has
                     no classifier-vetted "careful" mode. Shared labels do not
                     narrow its powers inside the box; research adds an output
                     target, shard substitutes a worktree but leaves Git metadata
@@ -5488,7 +5489,7 @@ async def spin(
                for Codex: "astra" (gpt-6.2-astra), "sol" (gpt-6.2-sol, default), "terra" (gpt-6.1-terra), "luna" (gpt-6-luna), "reserve", or a full model name;
                for Gemini: "carbon", "neon", "hydrogen", "argon", "pro" (3.1 Pro Preview, default), "flash"/"video" (3.8 Flash), or full model names;
                native video input uses @clip.mp4 in the prompt with the clip in working_dir;
-               for Kimi: "k3.1"/"latest"/"thinking" (K3.1 Pro, always thinking; default), "k3", "k2.6", "k2.7-code"/"code" (coding-focused, thinking-only), "highspeed", or full model names.
+               for Kimi Code 2.x: "code"/"latest"/"thinking" (K2.8 Preview; default), "k3", "k3-256k", "k3.1"/"k3.1-pro", "highspeed"/"k3.1-pro-highspeed", "k2.7-code-highspeed", or the six full kimi-code/ catalog IDs. k2.6/k2.7-code are unavailable and fail at launch.
                Use spin_harnesses() to see all available models.
         timeout: Kill spool after this many seconds (default: no timeout).
                  Exception: spools tagged with a review marker ("review", "fell-r1"
@@ -7801,7 +7802,7 @@ def _get_harnesses() -> dict:
         "kimi": {
             "models": KIMI_MODEL_ALIASES,
             "default_model": KIMI_DEFAULT_MODEL,
-            "requires": "kimi-cli",
+            "requires": "Kimi Code CLI 2.x (kimi), logged in to managed:kimi-code",
         },
     }
     for name, prof in _discover_profiles().items():
@@ -10324,115 +10325,113 @@ GEMINI_MODEL_ALIASES = {
     "gemma-4-mini": "gemma-4-26b-a4b-it",
 }
 
-# Source of truth: MoonshotAI/kimi-cli; aliases use the kimi-cli managed-provider
-# key format ("moonshot-ai/<model>"). Every value here MUST be registered under
-# [models.…] in the local kimi config (see ~/.kimi/config.toml) — kimi-cli silently
-# ignores an unknown -m model, falls back to an empty LLM, and reports "LLM not set"
-# (see _kimi_registered_models below, which guards against this).
-#
-# The moonshot-ai managed provider no longer ships standalone "kimi-k2-thinking" /
-# "kimi-k2-turbo-preview" models; thinking is now a model capability toggled with
-# kimi-cli's --thinking flag. The "thinking" alias therefore resolves to the current
-# general model and runs it in thinking mode (see KIMI_THINKING_ALIASES). Upgrade
-# kimi-cli and use interactive `/model` if a newly released managed model is missing.
-#
-# Checked 2026-11-19: https://platform.kimi.ai/docs/models,
-# https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart and authenticated
-# GET https://api.moonshot.ai/v1/models. K3.1 Pro and Pro Highspeed are both
-# always-thinking; preserve K3 and K2.7's required thinking too. K2.6/K2.7 are
-# restricted to pre-November accounts, not retired. The local kimi-cli 1.49.0
-# config registers both new managed IDs; other installations must register them.
-KIMI_DEFAULT_MODEL = "moonshot-ai/kimi-k3.1-pro"
+# Kimi Code 2.x subscription catalog, verified with CLI 2.7.0 on 2026-11-20.
+# Explicit version aliases never fall back to a different model.
+KIMI_DEFAULT_MODEL = "kimi-code/kimi-for-coding"
 KIMI_MODEL_ALIASES = {
-    "thinking": "moonshot-ai/kimi-k3.1-pro",
-    "latest": "moonshot-ai/kimi-k3.1-pro",
-    "k3.1": "moonshot-ai/kimi-k3.1-pro",
-    "k3.1-pro": "moonshot-ai/kimi-k3.1-pro",
-    "k3.1-pro-highspeed": "moonshot-ai/kimi-k3.1-pro-highspeed",
-    "k3": "moonshot-ai/kimi-k3",
-    "k2.6": "moonshot-ai/kimi-k2.6",
-    # k2.7-code — coding-specialized, thinking-only (see KIMI_THINKING_REQUIRED)
-    "k2.7-code": "moonshot-ai/kimi-k2.7-code",
-    "k2.7": "moonshot-ai/kimi-k2.7-code",
-    "code": "moonshot-ai/kimi-k2.7-code",
-    "k2.7-code-highspeed": "moonshot-ai/kimi-k2.7-code-highspeed",
-    "highspeed": "moonshot-ai/kimi-k3.1-pro-highspeed",
+    "latest": KIMI_DEFAULT_MODEL,
+    "thinking": KIMI_DEFAULT_MODEL,
+    "code": KIMI_DEFAULT_MODEL,
+    "k3": "kimi-code/k3",
+    "k3-256k": "kimi-code/k3-256k",
+    "k3.1": "kimi-code/k3.1-pro",
+    "k3.1-pro": "kimi-code/k3.1-pro",
+    "k3.1-pro-highspeed": "kimi-code/k3.1-pro-highspeed",
+    "highspeed": "kimi-code/k3.1-pro-highspeed",
+    "k2.7-code-highspeed": "kimi-code/kimi-for-coding-highspeed",
 }
-# Aliases whose resolved model should run with kimi-cli thinking mode enabled.
-KIMI_THINKING_ALIASES = {"thinking"}
-# Resolved models that are thinking-ONLY: the endpoint rejects type=disabled, so we
-# force --thinking no matter how the model was selected (alias or full model string).
-KIMI_THINKING_REQUIRED = {
-    "moonshot-ai/kimi-k3.1-pro",
-    "moonshot-ai/kimi-k3.1-pro-highspeed",
-    "moonshot-ai/kimi-k3",
-    "moonshot-ai/kimi-k2.7-code",
-    "moonshot-ai/kimi-k2.7-code-highspeed",
-}
+KIMI_UNAVAILABLE_ALIASES = {"k2.6", "k2.7", "k2.7-code"}
 
 
-def _kimi_config_path() -> Path:
-    """Path to the kimi-cli config, mirroring kimi-cli's own resolution.
-
-    kimi-cli reads ~/.kimi/config.toml unless overridden by --config-file; we honor
-    the same KIMI_CONFIG_FILE env override that kimi-cli respects for headless runs.
-    """
-    override = os.environ.get("KIMI_CONFIG_FILE")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".kimi" / "config.toml"
+def _kimi_binary() -> str:
+    """Prefer the Code installer location; never select the old kimi-cli binary."""
+    installed = Path.home() / ".kimi-code" / "bin" / "kimi"
+    return str(installed) if installed.is_file() else (shutil.which("kimi") or "kimi")
 
 
-def _kimi_registered_models() -> Optional[set]:
-    """Model keys registered under [models.*] in the kimi config.
-
-    Returns None (skip validation) when the config can't be read or parsed — e.g.
-    Python <3.11 without tomllib, a missing/malformed config, or a config with no
-    [models] table at all. Returning None means "don't block". Only an explicitly
-    present-but-empty [models] table yields the empty set ("config readable, models
-    table present, but no models registered").
-    """
+def _kimi_binary_error(binary: str) -> Optional[str]:
+    """Fail before inference if PATH resolves an old or unrelated CLI."""
     try:
-        import tomllib
-    except ImportError:
-        return None
+        result = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"Error: Cannot run Kimi Code CLI at {binary}: {exc}. Install Kimi Code 2.x."
+    version = result.stdout.strip()
+    if result.returncode != 0 or not re.fullmatch(r"(?:kimi(?:-code)? )?2\.\d+\.\d+(?:[-+][\w.-]+)?", version):
+        return f"Error: {binary} is not Kimi Code CLI 2.x (reported {version!r}); install Kimi Code 2.x."
+    return None
+
+
+def _kimi_config_path(process_env: Optional[Dict[str, str]] = None, cwd: Optional[str] = None) -> Path:
+    return _kimi_share_dir(process_env or _process_env(None), cwd or os.getcwd()) / "config.toml"
+
+
+def _kimi_registered_models(process_env: Optional[Dict[str, str]] = None, cwd: Optional[str] = None) -> Optional[set]:
+    """Only accept aliases bound to their named subscription model and provider.
+
+    Registration is not proof of entitlement. Provider failures still have to
+    fail the spool. Missing or malformed configuration fails preflight closed.
+    """
+    import tomllib
+
     try:
-        with open(_kimi_config_path(), "rb") as f:
+        with open(_kimi_config_path(process_env, cwd), "rb") as f:
             data = tomllib.load(f)
     except (OSError, ValueError):
         return None
-    models = data.get("models")
-    if not isinstance(models, dict):
+    models = data.get("models", {})
+    providers = data.get("providers", {})
+    if not isinstance(models, dict) or not isinstance(providers, dict):
         return None
-    return set(models.keys())
+    provider = providers.get("managed:kimi-code", {})
+    if not isinstance(provider, dict):
+        return None
+    endpoint = "https://api.kimi.ai/coding/v1"
+    if provider.get("type") != "kimi" or str(provider.get("base_url", "")).rstrip("/") != endpoint:
+        return set()
+    return {
+        name
+        for name, spec in models.items()
+        if isinstance(spec, dict)
+        and name.startswith("kimi-code/")
+        and spec.get("provider") == "managed:kimi-code"
+        and spec.get("model") == name.removeprefix("kimi-code/")
+        and str(spec.get("base_url", endpoint)).rstrip("/") == endpoint
+    }
 
 
-def _kimi_validate_model(resolved_model: Optional[str]) -> Optional[str]:
-    """Return an error string if resolved_model isn't registered in the kimi config.
-
-    Guards against kimi-cli's silent fallback: an unknown -m model produces an empty
-    LLM and the opaque "LLM not set" message with no agent output. We surface a clear,
-    actionable error instead. Best-effort — returns None (allow) when the config can't
-    be inspected (see _kimi_registered_models).
-    """
-    if not resolved_model:
+def _kimi_validate_model(
+    resolved_model: Optional[str], process_env: Optional[Dict[str, str]] = None, cwd: Optional[str] = None
+) -> Optional[str]:
+    if resolved_model in KIMI_UNAVAILABLE_ALIASES:
+        return (
+            f"Error: Kimi alias '{resolved_model}' has no matching model on the Kimi Code subscription. "
+            "Choose code (K2.8 Preview) or k2.7-code-highspeed explicitly; no fallback was used."
+        )
+    if not resolved_model or not resolved_model.startswith("kimi-code/"):
+        return f"Error: Kimi model '{resolved_model}' is not a Kimi Code subscription model. Use spin_harnesses()."
+    if resolved_model not in KIMI_MODEL_ALIASES.values():
+        return (
+            f"Error: Kimi model '{resolved_model}' is outside Spindle's verified subscription catalog. "
+            "Use spin_harnesses(); arbitrary registered names are refused because the endpoint can silently accept unknown IDs."
+        )
+    registered = _kimi_registered_models(process_env, cwd)
+    config = _kimi_config_path(process_env, cwd)
+    if registered is None:
+        return (
+            f"Error: Cannot read Kimi Code model configuration at {config}; install Kimi Code 2.x and run kimi login."
+        )
+    if resolved_model in registered:
         return None
-    registered = _kimi_registered_models()
-    if registered is None or resolved_model in registered:
-        return None
-    available = ", ".join(sorted(registered)) if registered else "(none)"
     return (
-        f"Error: Kimi model '{resolved_model}' is not registered in the kimi config "
-        f"({_kimi_config_path()}). kimi-cli would silently fall back to an empty LLM "
-        f"and report 'LLM not set'. Available models: {available}. "
-        f"Upgrade kimi-cli and use interactive `/model` to refresh managed models, "
-        f"or add the model to the config."
+        f"Error: Kimi model '{resolved_model}' is not registered with its matching model id on "
+        f"managed:kimi-code in {config}. Available subscription models: {', '.join(sorted(registered)) or '(none)'}. "
+        "Run kimi login and check /model; no fallback was used."
     )
 
 
 def _kimi_bwrap_binary(process_env: Dict[str, str]) -> Optional[str]:
     """Resolve Spindle's external filesystem boundary for Kimi."""
-    del process_env  # Caller env belongs to kimi-cli, not the trusted wrapper.
+    del process_env  # Caller env belongs to Kimi Code, not the trusted wrapper.
     resolved = shutil.which("bwrap")
     if not resolved or not Path(resolved).is_absolute():
         return None
@@ -10473,14 +10472,14 @@ def _kimi_bwrap_required_message(permission: Optional[str], shard: bool) -> str:
 
 
 def _kimi_share_dir(process_env: Dict[str, str], cwd: str) -> Path:
-    """Resolve kimi-cli's writable state directory in the child environment."""
-    configured = process_env.get("KIMI_SHARE_DIR")
+    """Resolve Kimi Code's data root in the child environment."""
+    configured = process_env.get("KIMI_CODE_HOME")
     if configured:
         path = Path(configured)
         if not path.is_absolute():
             path = Path(cwd) / path
     else:
-        path = Path(process_env.get("HOME", str(Path.home()))) / ".kimi"
+        path = Path(process_env.get("HOME", str(Path.home()))) / ".kimi-code"
     return path.resolve()
 
 
@@ -10493,15 +10492,13 @@ def _kimi_boundary_write_paths(
 ) -> list[str]:
     """Return the host paths Kimi may write through Spindle's bwrap.
 
-    Kimi's headless mode auto-approves tool calls, and kimi-cli refuses to start
-    unless its work directory is writable. Shared permission names therefore do
-    not narrow Kimi's in-box powers: the useful boundary is the requested working
-    directory (or shard worktree), plus an explicit research output path when
-    present. The kimi-cli state directory is also writable so sessions, logs,
-    credentials, and downloaded helper binaries continue to work.
+    Kimi Code prompt mode uses auto permission. Shared profile names do not
+    narrow its in-box powers. The boundary is the working directory (or shard),
+    an explicit research output target, and the Code data root for sessions,
+    credentials and caches. This preserves the existing Kimi filesystem policy.
     """
     paths: list[Path] = []
-    del permission  # Compatibility input; kimi-cli has no corresponding policy.
+    del permission  # Compatibility input; Code prompt mode always uses auto.
 
     work_path = Path(shard_info["worktree_path"]) if shard_info else Path(cwd)
     paths.append(work_path)
@@ -10511,7 +10508,7 @@ def _kimi_boundary_write_paths(
     share_dir = _kimi_share_dir(process_env, cwd)
     if not share_dir.exists() or not share_dir.is_dir():
         raise ValueError(
-            f"Kimi state directory {share_dir} does not exist; initialize kimi-cli first "
+            f"Kimi state directory {share_dir} does not exist; initialize Kimi Code first "
             f"or use permission=full without shard intent for an uncontained setup run"
         )
     paths.append(share_dir)
@@ -10559,7 +10556,7 @@ def _kimi_bwrap_wrap(
 ) -> list:
     """Put the whole Kimi process behind a read-only-root filesystem boundary.
 
-    This is deliberately external to kimi-cli: headless Kimi auto-approves its
+    This is deliberately external to Kimi Code: prompt mode auto-approves its
     tools, while bwrap makes those approvals harmless outside the explicit write
     set. A private tmpfs prevents `/tmp` from becoming a host-wide escape hatch.
     """
@@ -10922,25 +10919,25 @@ def _kimi_spin_sync(
     except ValueError as exc:
         return f"Error: {exc}"
 
-    # Default to K3.1 Pro. Check local registration before reserving a slot or creating
-    # a shard because kimi-cli silently falls back to an empty LLM for an unknown model.
+    # Validate the subscription identity before reserving a slot or creating a shard.
     resolved_model = KIMI_MODEL_ALIASES.get(model, model) if model else KIMI_DEFAULT_MODEL
-    # K3.1 Pro, K3 and K2.7 Code require thinking, including both highspeed variants.
-    # Check the resolved ID so defaults, aliases and full IDs all get --thinking.
-    enable_thinking = (bool(model) and model in KIMI_THINKING_ALIASES) or (resolved_model in KIMI_THINKING_REQUIRED)
-    model_error = _kimi_validate_model(resolved_model)
+    model_error = _kimi_validate_model(resolved_model, process_env, working_dir)
     if model_error:
         return model_error
+    kimi_binary = _kimi_binary()
+    binary_error = _kimi_binary_error(kimi_binary)
+    if binary_error:
+        return binary_error
 
     # Refuse before reserving a slot or creating a worktree. bwrap itself cannot
-    # fail open: if it later cannot construct the namespace, kimi-cli never runs.
+    # fail open: if it later cannot construct the namespace, Kimi Code never runs.
     bwrap_bin = _kimi_bwrap_binary(process_env) if use_bwrap else None
     if use_bwrap and not bwrap_bin:
         return f"Error: {_kimi_bwrap_required_message(permission, shard)}"
-    configured_share_dir = process_env.get("KIMI_SHARE_DIR")
+    configured_share_dir = process_env.get("KIMI_CODE_HOME")
     if use_bwrap and shard and configured_share_dir and not Path(configured_share_dir).is_absolute():
         return (
-            "Error: relative KIMI_SHARE_DIR is not supported with Kimi shard intent; "
+            "Error: relative KIMI_CODE_HOME is not supported with Kimi shard intent; "
             "use an absolute state-directory path"
         )
 
@@ -10954,7 +10951,7 @@ def _kimi_spin_sync(
 
     # Generate spool ID and session ID
     spool_id = "kimi-" + str(uuid.uuid4())[:8]
-    session_id = str(uuid.uuid4())  # Generate our own session ID
+    session_id = None  # Kimi Code emits the new ID in session.resume_hint.
 
     # Atomically check concurrency limit and create initial spool entry
     success, error_msg = _try_reserve_slot_and_create(
@@ -11013,29 +11010,9 @@ Your task:
 """
         effective_prompt = shard_preamble + effective_prompt
 
-    # Build kimi command: headless mode with auto-approve, stream-json output, and
-    # explicit session ID. Kimi has no classifier-vetted "careful" mode; every
-    # non-full launch is bounded externally below.
-    kimi_cmd = [
-        "kimi-cli",
-        "--session",
-        session_id,
-        "--print",
-        "--yolo",
-        "--output-format",
-        "stream-json",
-        "-p",
-        effective_prompt,
-    ]
-
-    if resolved_model:
-        kimi_cmd.extend(["-m", resolved_model])
-
-    if enable_thinking:
-        kimi_cmd.append("--thinking")
-
-    if cwd:
-        kimi_cmd.extend(["-w", cwd])
+    # Prompt mode implies auto permission. --yolo/--auto/--print/-w/--thinking
+    # are invalid here. cwd is supplied to the process; the CLI creates its session.
+    kimi_cmd = [kimi_binary, "--output-format", "stream-json", "-p", effective_prompt, "-m", resolved_model]
 
     if system_prompt:
         # Kimi CLI doesn't have a separate system prompt flag,
@@ -11103,11 +11080,11 @@ Your task:
         "status": "pending",
         "prompt": prompt,
         "result": None,
-        "session_id": session_id,  # Store our generated session ID
+        "session_id": session_id,
         "working_dir": working_dir,
         "execution_cwd": cwd,
         "model": resolved_model or "auto",
-        "thinking": enable_thinking,
+        "kimi_protocol": "code-2",
         "system_prompt": system_prompt,
         "tags": tag_list,
         "timeout": timeout,
@@ -11172,18 +11149,18 @@ def _kimi_respin_sync(
         )
         return f"Error: {message}"
 
-    # Inherit model from original spool. The stored model is already a resolved
-    # "moonshot-ai/<model>" key (or "auto"); validate it before reserving a slot so a
-    # stale model fails cleanly rather than as kimi-cli's opaque "LLM not set".
+    if original_spool.get("kimi_protocol") != "code-2":
+        return "Error: Legacy Kimi 1.x sessions cannot resume in Kimi Code 2.x; start a fresh spin."
+    if not session_id:
+        return "Error: Kimi Code session id is unavailable; start a fresh spin."
     model = original_spool.get("model")
-    if model == "auto":
-        model = None  # Let CLI choose
-    model_error = _kimi_validate_model(model)
+    model_error = _kimi_validate_model(model, process_env, execution_cwd)
     if model_error:
         return model_error
-
-    # Inherit thinking mode from the original spool.
-    enable_thinking = bool(original_spool.get("thinking"))
+    kimi_binary = _kimi_binary()
+    binary_error = _kimi_binary_error(kimi_binary)
+    if binary_error:
+        return binary_error
 
     research_target = original_spool.get("research_target")
 
@@ -11246,27 +11223,7 @@ def _kimi_respin_sync(
     if not success:
         return error_msg
 
-    # Build kimi resume command: use explicit session ID
-    kimi_cmd = [
-        "kimi-cli",
-        "--session",
-        session_id,  # Use the explicit session ID from the original spool
-        "--print",
-        "--yolo",
-        "--output-format",
-        "stream-json",
-        "-p",
-        prompt,
-    ]
-
-    if model:
-        kimi_cmd.extend(["-m", model])
-
-    if enable_thinking:
-        kimi_cmd.append("--thinking")
-
-    if execution_cwd:
-        kimi_cmd.extend(["-w", execution_cwd])
+    kimi_cmd = [kimi_binary, "--session", session_id, "--output-format", "stream-json", "-p", prompt, "-m", model]
 
     if use_bwrap:
         try:
@@ -11294,7 +11251,7 @@ def _kimi_respin_sync(
         "working_dir": working_dir,
         "execution_cwd": execution_cwd,
         "model": model or "auto",
-        "thinking": enable_thinking,
+        "kimi_protocol": "code-2",
         "system_prompt": None,
         "tags": tag_list,
         "timeout": respin_timeout,
@@ -11977,7 +11934,7 @@ def _doctor_harness_check(
     lines = []
     detected = {}
     for harness in ("claude-code", "codex", "gemini", "kimi"):
-        command = HARNESS_COMMANDS[harness]
+        command = _kimi_binary() if harness == "kimi" else HARNESS_COMMANDS[harness]
         path, version = _probe_command(command)
         if path:
             detected[harness] = {"command": command, "path": path, "version": version}
@@ -11996,7 +11953,7 @@ def _doctor_harness_check(
             "harnesses",
             "fail",
             "no harness CLI found — spindle cannot spawn anything",
-            lines + ["install at least one: claude, codex, gemini, or kimi-cli"],
+            lines + ["install at least one: claude, codex, gemini, or kimi"],
             detected=detected,
             profiles=profiles,
         )
@@ -13450,7 +13407,7 @@ def main():
     spin_parser.add_argument(
         "--model",
         "-m",
-        help="Model to use (e.g. haiku/sonnet/opus/fable or pinned fable-5.2/opus-5.5/sonnet-5.5/haiku-5.5 for Claude, astra/sol (6.2 default)/terra/luna/reserve for Codex, carbon/neon/hydrogen/argon/pro (default)/flash/video for Gemini, k3.1 (default)/latest/thinking/highspeed/k3/k2.6/k2.7-code for Kimi)",
+        help="Model to use (e.g. haiku/sonnet/opus/fable or pinned fable-5.2/opus-5.5/sonnet-5.5/haiku-5.5 for Claude, astra/sol (6.2 default)/terra/luna/reserve for Codex, carbon/neon/hydrogen/argon/pro (default)/flash/video for Gemini, code (K2.8 Preview default)/latest/thinking/k3/k3-256k/k3.1/highspeed/k2.7-code-highspeed for Kimi Code 2.x)",
     )
     spin_parser.add_argument(
         "--harness",

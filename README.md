@@ -38,7 +38,7 @@ MCP server for multi-harness AI agent delegation. Hand a task to an agent (Claud
   - [Claude CLI](https://docs.anthropic.com/en/docs/claude-code) (`claude`) — the default harness
   - [Codex CLI](https://developers.openai.com/codex/cli/) (`codex`)
   - [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`)
-  - [Kimi CLI](https://github.com/MoonshotAI/kimi-cli) (`kimi-cli`)
+  - [Kimi Code CLI 2.x](https://moonshotai.github.io/kimi-code/) (`~/.kimi-code/bin/kimi` or `kimi` on PATH)
 - Git (for shard/worktree functionality)
 - `bwrap` (bubblewrap), on Linux, for filesystem-contained shards and every
   non-`full` Kimi launch. Bubblewrap does not exist on macOS: shards there are
@@ -578,25 +578,14 @@ Spindle supports multiple AI agent harnesses, allowing you to choose the best to
 - Native video: put `@clip.mp4` in the prompt and set `working_dir` to its directory. Verified with Gemini CLI 0.39.1; local files are limited to 20 MiB. See [video setup and limits](docs/GEMINI_VIDEO.md).
 - Use `harness="gemini"`
 
-**Kimi CLI** - Moonshot AI's Kimi models via `kimi-cli`
-- Thinking mode for complex reasoning
-- Models: `"k3.1"`/`"k3.1-pro"`/`"latest"`/`"thinking"` (K3.1 Pro, always thinking; default), `"highspeed"`/`"k3.1-pro-highspeed"` (K3.1 Pro Highspeed, always thinking), `"k3"`, `"k2.7-code"`, `"k2.6"`, or any full model name
-- Kimi headless mode auto-approves its tool calls; it has no classifier-vetted
-  or genuinely "careful" mode. Spindle therefore wraps every Kimi process
-  except `full` without shard intent in its own bwrap filesystem boundary. The
-  default makes only the requested working directory and Kimi's state directory
-  writable, with private `/tmp` and filesystem-path runtime sockets hidden behind
-  a private `/run`; host processes and IPC are in separate namespaces. The
-  network namespace remains shared, so localhost services and abstract Unix
-  sockets remain reachable. Shards substitute their worktree, and research adds
-  its explicit output target. External Git metadata stays read-only, so Kimi leaves shard changes
-  uncommitted. The caller inspects and commits them in the worktree, then calls
-  `shard_merge`. Kimi refuses to
-  start with a read-only work directory, so shared names such as `readonly` and
-  `careful` do not narrow its powers inside that box. Shard intent always stays
-  contained; `full` without a shard explicitly runs uncontained. Shard launches
-  require an absolute `KIMI_SHARE_DIR` when that override is used.
-- Use `harness="kimi"`
+**Kimi Code CLI 2.x** — Kimi Pro subscription via `managed:kimi-code`
+- Default: `code` / `latest` / `thinking` → `kimi-code/kimi-for-coding` (K2.8 Preview).
+- Also: `k3`, `k3-256k`, `k3.1` / `k3.1-pro`, `highspeed` / `k3.1-pro-highspeed`, and `k2.7-code-highspeed`. `k2.6`, `k2.7`, and `k2.7-code` fail explicitly; they are not aliases for a different model.
+- Uses `kimi -p ... --output-format stream-json`. The stored result contains the answer only; failures are errors. `respin` continues the session ID returned by Kimi. Legacy 1.x sessions require a fresh spin.
+- Prompt mode automatically permits shell commands and file operations, subject to configured deny rules. **This is a shell-capable agent**, including when called by Mill. `system_prompt` is prepended as user instructions, not installed as a privileged system message.
+- Shared permission names do not provide classifier-vetted careful mode or enforced read-only tool access. Every launch except `full` without shard intent runs in Spindle's bwrap boundary: working directory and Code state writable, private `/tmp` and `/run`, isolated host processes and IPC, shared network. Research adds its output target; shards substitute their worktree and leave external Git metadata read-only. `full` without a shard is uncontained.
+- State defaults to `~/.kimi-code`; override with `KIMI_CODE_HOME` (absolute with shards). `working_dir` is required and becomes process cwd. Bubblewrap is required for contained launches.
+- Use `harness="kimi"`. See [migration and live evidence](docs/KIMI_CODE_2.md) for aliases, permissions, and verification.
 
 Model catalog checked 2026-11-19. Claude rolling aliases and its `sonnet`
 default remain delegated to the CLI; direct Anthropic currently resolves Fable
@@ -661,8 +650,8 @@ result = unspool(spool_id)  # Auto-detects harness
 - Google account login (`gemini` → "Login with Google") or `GEMINI_API_KEY` env var
 
 **Kimi CLI:**
-- [Kimi CLI](https://github.com/MoonshotAI/kimi-cli) installed (`pip install kimi-cli`)
-- Auth via `kimi-cli login` or API key in `~/.kimi/config.toml`
+- [Kimi Code CLI 2.x](https://moonshotai.github.io/kimi-code/) installed
+- Auth via `~/.kimi-code/bin/kimi login`; subscription models in `~/.kimi-code/config.toml`
 - Bubblewrap (`bwrap`) installed for normal use; only `permission="full"` opts
   out of Spindle's external filesystem containment
 
@@ -758,7 +747,7 @@ abandonment.
 - `harness` (optional): "claude-code" (default), "codex", "gemini", "kimi", or a lodged profile name (see [Profiles](#profiles))
 - `working_dir` (required): Project directory for every harness
 - `permission` (optional): "readonly" (alias "manual"), "careful" (default, = auto), "full", "shard", "careful+shard", "research", "research+shard", "auto", "auto+shard" (readonly/manual cannot be combined with shard intent; `auto` variants are Claude-only; other names map to harness-specific enforcement, and Kimi accepts them for compatibility but has no "careful" approval mode)
-- `model` (optional): Model to use ("sonnet", "opus", "fable", "haiku" rolling aliases or pinned "fable-5.2", "opus-5.5", "sonnet-5.5", "haiku-5.5" for Claude; "astra", "sol", "terra", "luna", "reserve" for Codex; "carbon", "neon", "hydrogen", "argon", "flash", "pro", "video" for Gemini; "k3.1", "highspeed", "k3", "latest", "thinking", "k2.7-code", "k2.6" for Kimi)
+- `model` (optional): Model to use ("sonnet", "opus", "fable", "haiku" rolling aliases or pinned "fable-5.2", "opus-5.5", "sonnet-5.5", "haiku-5.5" for Claude; "astra", "sol", "terra", "luna", "reserve" for Codex; "carbon", "neon", "hydrogen", "argon", "flash", "pro", "video" for Gemini; "code" (default), "k3.1", "highspeed", "k3", "k3-256k", "latest", "thinking", "k2.7-code-highspeed" for Kimi Code 2.x)
 - `timeout` (optional): Auto-kill after N seconds
 - `wait` (default True): Block for the result; False returns an ID immediately
 - `wait_timeout` (optional): Stop waiting after N seconds without killing the spool; omitted or `0` means no deadline
@@ -952,7 +941,7 @@ filesystem semantics above.
 1. **spin()** reserves a spool record in `~/.spindle/spools/` and starts a
    detached per-spool owner process (`spindle_owner.py`) under a watchdog that
    contains the spool's processes if the owner crashes
-2. The owner runs the harness CLI (claude, codex, gemini, or kimi-cli) with the
+2. The owner runs the harness CLI (claude, codex, gemini, or kimi) with the
    prompt, writes its output beside the record, stops it at its timeout, and
    records how it ended. Claude runs under a stream driver
    (`spindle_claude_driver.py`) that keeps the session open while background

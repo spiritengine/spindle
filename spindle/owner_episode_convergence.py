@@ -461,11 +461,30 @@ def _natural_proposal(record: dict, stdout: str, stderr: str, exit_code: int | N
         else:
             proposal["error"] = no_output
     elif harness == "kimi":
-        if stdout.strip():
-            proposal["result"] = spindle._extract_kimi_result(stdout) or stdout
-            proposal["status"] = "complete"
+        proposal["result"] = spindle._extract_kimi_result(stdout)
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "session.resume_hint" and isinstance(event.get("session_id"), str):
+                proposal["session_id"] = event["session_id"]
+            if event.get("role") == "error" or event.get("type") == "error":
+                proposal["error"] = str(event.get("message") or event.get("content") or event.get("error") or event)
+        if proposal["error"]:
+            pass
+        elif exit_code not in (0, None):
+            proposal["error"] = stderr.strip()[-2000:] or f"Kimi Code exited with code {exit_code}"
+        elif record.get("kimi_protocol") == "code-2" and exit_code is None:
+            proposal["error"] = "Kimi Code exit status unavailable"
+        elif proposal["result"] is None:
+            proposal["error"] = stderr.strip()[-2000:] or "Kimi Code exited without an assistant answer"
+        elif record.get("kimi_protocol") == "code-2" and not proposal["session_id"]:
+            proposal["error"] = "Kimi Code exited without a session.resume_hint"
         else:
-            proposal["error"] = stderr[:500] if stderr.strip() else no_output
+            proposal["status"] = "complete"
     else:
         driver_stream = record.get("claude_protocol") == spindle.CLAUDE_PROTOCOL_STREAM_V1
         if stdout.strip():
