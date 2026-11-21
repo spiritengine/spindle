@@ -283,7 +283,14 @@ SPINDLE_DIR = _STORE_LAYOUT.active_root
 # Canonical location for lodged profiles (folder-per-profile, each holding a
 # profile.json). Sits beside the spool store and honors SPINDLE_HOME the same
 # way, so tests redirect both with one env var and never read real profiles.
-SPINDLE_PROFILES_DIR = Path(os.environ.get("SPINDLE_HOME", str(Path.home() / ".spindle"))) / "profiles"
+SPINDLE_HOME = Path(os.environ.get("SPINDLE_HOME", str(Path.home() / ".spindle")))
+SPINDLE_PROFILES_DIR = SPINDLE_HOME / "profiles"
+
+# Shared environment file for every launch entry point. The systemd service
+# historically read this with EnvironmentFile=, but direct CLI invocations did
+# not. Loading it at child-environment construction keeps CLI, stdio MCP and
+# HTTP MCP launches identical without putting any values in spool records.
+SPINDLE_ENV_FILE = SPINDLE_HOME / "env"
 
 # Built-in harness names. These always win over a same-named lodged profile.
 BUILTIN_HARNESSES = {"claude-code", "codex", "gemini", "kimi"}
@@ -2179,6 +2186,10 @@ def _resolve_spool_for_respin(handle: str) -> Optional[dict]:
 _PROFILE_ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+class _ProfileEnvironmentError(ValueError):
+    """A profile references a variable unavailable at launch time."""
+
+
 def _profile_roots() -> list:
     """Return the directories scanned for profiles, lowest precedence first.
 
@@ -2275,11 +2286,12 @@ def _op_inject(value: str, name: str) -> str:
     return proc.stdout
 
 
-def _resolve_profile_value(value, name: str = "<profile>"):
+def _resolve_profile_value(value, name: str = "<profile>", environment: Optional[Dict[str, str]] = None):
     """Resolve a single profile string value at spawn time.
 
-    1. Expand every ``${ENV_VAR}`` from os.environ. An unset var is left as the
-       literal ``${VAR}`` and a warning is logged (never crashes).
+    1. Expand every ``${ENV_VAR}`` from the shared launch environment (the
+       process environment overlaid by ``SPINDLE_ENV_FILE``). An unset var
+       raises before a spool is created.
     2. If the (expanded) value contains ``op://``, resolve it via
        ``strongbox``/``op`` inject; if neither is installed, leave it literal.
 
@@ -2288,17 +2300,16 @@ def _resolve_profile_value(value, name: str = "<profile>"):
     if not isinstance(value, str):
         return value
 
+    source_env = environment if environment is not None else _process_env()
+
     def _expand(match: "re.Match") -> str:
         var = match.group(1)
-        if var in os.environ:
-            return os.environ[var]
-        logger.warning(
-            "spindle: profile %s: env var %s is unset; leaving ${%s} literal",
-            name,
-            var,
-            var,
+        if var in source_env:
+            return source_env[var]
+        raise _ProfileEnvironmentError(
+            f"profile {name!r}: environment variable {var!r} is unset; "
+            f"looked in the process environment and {SPINDLE_ENV_FILE}"
         )
-        return match.group(0)
 
     resolved = _PROFILE_ENV_RE.sub(_expand, value)
     if "op://" in resolved:
@@ -2359,8 +2370,12 @@ def _resolve_profile_overrides(profile: dict) -> dict:
     if base_url and not config_dir:
         config_dir = str(SPINDLE_PROFILES_DIR / name / "claude-config")
 
+    # Read once per profile resolution so every field sees one consistent
+    # snapshot even if the file is replaced during launch preparation.
+    source_env = _process_env()
+
     def _r(v):
-        return _resolve_profile_value(v, name)
+        return _resolve_profile_value(v, name, source_env)
 
     env: Dict[str, str] = {}
     if base_url:
@@ -2373,7 +2388,14 @@ def _resolve_profile_overrides(profile: dict) -> dict:
         try:
             Path(resolved_cfg).mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            logger.warning("spindle: profile %s: could not create config_dir %s: %s", name, resolved_cfg, exc)
+            # resolved_cfg may have come from the shared secret-bearing env
+            # file. Report the failure without emitting either the value or an
+            # OSError message that can repeat it.
+            logger.warning(
+                "spindle: profile %s: could not create resolved config_dir (%s)",
+                name,
+                type(exc).__name__,
+            )
     for key, val in env_spec.items():
         env[key] = _r(val)
 
@@ -2418,7 +2440,9 @@ def _profile_spawn_env(
     the fresh-spin path can surface it to the caller. ``strict`` False (the
     resume/retry default) logs and degrades to the caller env alone — a
     deleted/corrupted profile loses the alt endpoint on resume rather than
-    crashing the recovery.
+    crashing the recovery. An unresolved ``${VAR}`` always raises, regardless
+    of ``strict``: silently losing a profile's endpoint or key would launch the
+    wrong provider.
 
     Returns ``(spawn_env, model, extra_args, resolved)``. ``resolved`` is True
     only when the profile loaded and resolved; resume paths gate re-injecting
@@ -2440,6 +2464,11 @@ def _profile_spawn_env(
 
     try:
         overrides = _resolve_profile_overrides(prof)
+    except _ProfileEnvironmentError:
+        # A profile that still exists but cannot resolve its launch-time values
+        # must never degrade to the default endpoint. This applies equally to
+        # fresh spin, respin and retry.
+        raise
     except ValueError as exc:
         if strict:
             raise
@@ -5010,7 +5039,11 @@ def _spawn_detached(
     # settlement of the new owner.
     _get_owner_exit_path(spool_id).unlink(missing_ok=True)
 
+    spool = _read_spool(spool_id) or {}
     process_env = _process_env(env)
+    # Filter after the final merge, including file edits since Kimi preflight.
+    if spool.get("harness") == "kimi" and (spool.get("filesystem_boundary") or {}).get("kind") == "bwrap":
+        process_env = _kimi_contained_spawn_env(process_env)
     executable = str(cmd[0]) if cmd else ""
     resolved_executable = (
         executable if os.path.isabs(executable) else shutil.which(executable, path=process_env.get("PATH"))
@@ -5018,7 +5051,6 @@ def _spawn_detached(
     if not resolved_executable or not os.access(resolved_executable, os.X_OK):
         raise FileNotFoundError(f"executable not found or not runnable: {executable}")
 
-    spool = _read_spool(spool_id) or {}
     episode = spool.get("owner_episode") or {}
     direct_compatibility_launch = not episode
     if direct_compatibility_launch:
@@ -6396,6 +6428,18 @@ def _respin_sync(handle: str, prompt: str, rebuild: bool = False) -> str:
         if conflict:
             return f"Error: {conflict}"
 
+        # Resolve a lodged profile before reserving a spool. In particular, an
+        # unavailable ${VAR} must make respin fail at launch rather than leave a
+        # pending record or silently resume against the default endpoint.
+        caller_env = original_spool.get("env") if original_spool else None
+        profile_name = original_spool.get("profile") if original_spool else None
+        try:
+            spawn_env, resume_model, profile_extra_args, resolved = _profile_spawn_env(
+                profile_name, caller_env, model=original_spool.get("model")
+            )
+        except _ProfileEnvironmentError as exc:
+            return f"Error: {exc}"
+
         # Generate spool ID first
         spool_id = str(uuid.uuid4())[:8]
         respin_timeout, timeout_disabled = _replay_launch_timeout(original_spool)
@@ -6454,12 +6498,6 @@ def _respin_sync(handle: str, prompt: str, rebuild: bool = False) -> str:
         shard_info = original_spool.get("shard")
         cwd = original_spool.get("working_dir") or (shard_info or {}).get("worktree_path") or os.getcwd()
 
-        # The caller's explicit env is all that was persisted on the original
-        # spool (profile secrets are never written to disk). It is what we
-        # persist again and what we overlay on a re-resolved profile env.
-        caller_env = original_spool.get("env") if original_spool else None
-        spawn_env = caller_env
-
         # Profile spools: re-resolve the profile fresh so the resume hits the
         # same endpoint/config_dir (and picks up any rotated secrets), and
         # re-inject the model + extra_args — a --resume against an alt
@@ -6474,14 +6512,10 @@ def _respin_sync(handle: str, prompt: str, rebuild: bool = False) -> str:
         # re-injecting --model/extra_args in that case (matching a non-profile
         # resume) rather than forcing an alt-endpoint model onto the default
         # endpoint.
-        profile_name = original_spool.get("profile") if original_spool else None
         # resume_model is the effective model recorded at spin. When it is None
         # (profile sets no default and no caller model was given) we deliberately
         # omit --model and let the alt endpoint use its own default — matching
         # the original spin.
-        spawn_env, resume_model, profile_extra_args, resolved = _profile_spawn_env(
-            profile_name, caller_env, model=original_spool.get("model")
-        )
         if resolved:
             if resume_model:
                 cmd_flags.extend(["--model", CLAUDE_MODEL_ALIASES.get(resume_model, resume_model)])
@@ -7389,9 +7423,12 @@ async def spool_retry(spool_id: str) -> str:
         # endpoint. caller_env stays the only env persisted on the new spool.
         caller_env = spool.get("env")
         profile_name = spool.get("profile")
-        spawn_env, retry_model, profile_extra_args, _ = _profile_spawn_env(
-            profile_name, caller_env, model=spool.get("model")
-        )
+        try:
+            spawn_env, retry_model, profile_extra_args, _ = _profile_spawn_env(
+                profile_name, caller_env, model=spool.get("model")
+            )
+        except _ProfileEnvironmentError as exc:
+            return f"Error: {exc}"
         return await asyncio.to_thread(
             _spin_sync,
             spool.get("prompt", ""),  # prompt
@@ -8490,9 +8527,122 @@ _CODEX_REFUSAL_PERSISTENCE_DIAGNOSTIC_MAX_CHARS = 180
 _CODEX_RESPIN_SESSION_BINDING = "_codex_respin_source_session_id"
 
 
+def _decode_spindle_env_value(raw: str) -> str:
+    """Decode a single unquoted value or one whole quoted value, without expansion."""
+    value = []
+    raw = raw.lstrip(" \t\r")
+    quote = raw[0] if raw.startswith(("'", '"')) else None
+    i = int(quote is not None)
+    end = 0
+    while i < len(raw):
+        char = raw[i]
+        if char == quote:
+            if raw[i + 1 :].strip(" \t\r"):
+                raise ValueError("extra text after quoted value")
+            return "".join(value)
+        if char == "\\" and quote != "'":
+            if i + 1 >= len(raw):
+                raise ValueError("trailing backslash")
+            nxt = raw[i + 1]
+            # Inside double quotes, systemd follows shell double-quote rules:
+            # backslash is special only before these characters. Otherwise it
+            # is part of the value.
+            if quote == '"' and nxt not in {'"', "\\", "$", "`"}:
+                value.append("\\")
+            value.append(nxt)
+            end = len(value)
+            i += 2
+            continue
+        value.append(char)
+        if char not in " \t\r":
+            end = len(value)
+        i += 1
+    if quote is not None:
+        raise ValueError("unterminated quote")
+    return "".join(value[:end])
+
+
+# These two patterns only find the end of a rejected assignment, so its
+# multiline remainder cannot be mistaken for independent assignments.
+_SPINDLE_ENV_QUOTED = re.compile(rb"""[ \t\r]*(?:'[^']*(?:'|\Z)|"(?:[^"\\]|\\[\s\S])*(?:"|\\?\Z))""")
+_SPINDLE_ENV_UNQUOTED = re.compile(rb"(?:[^\\\n]|\\[\s\S])*\\?")
+_SPINDLE_ENV_READ_LOCK = threading.Lock()
+_SPINDLE_ENV_LAST_READ: dict[Path, tuple] = {}
+
+
+def _load_spindle_env_file(path: Optional[Path] = None) -> Dict[str, str]:
+    """Read the optional UTF-8 env file without logging values.
+
+    Accept LF or CRLF lines with one NAME=value assignment, blank lines, and
+    whole-line # or ; comments. Values are unquoted (interior quotes literal)
+    or enclosed in one pair of single or double quotes. Unquoted backslashes
+    escape the next character. Single quotes preserve backslashes and double
+    quotes only unescape backslash, double quote, dollar, and backtick.
+    There is no expansion. Later assignments win. Unsupported or malformed
+    assignments are skipped, with line-number warnings once per file version.
+    """
+    env_path = path or SPINDLE_ENV_FILE
+    with _SPINDLE_ENV_READ_LOCK:
+        try:
+            with env_path.open("rb") as stream:
+                data = stream.read()
+                stat = os.fstat(stream.fileno())
+        except FileNotFoundError:
+            _SPINDLE_ENV_LAST_READ.pop(env_path, None)
+            return {}
+        except OSError as exc:
+            version = (exc.errno,)
+            if _SPINDLE_ENV_LAST_READ.get(env_path) != version:
+                logger.warning("spindle: could not read environment file %s", env_path)
+            _SPINDLE_ENV_LAST_READ[env_path] = version
+            return {}
+        version = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        warn = _SPINDLE_ENV_LAST_READ.get(env_path) != version
+        _SPINDLE_ENV_LAST_READ[env_path] = version
+
+    loaded: Dict[str, str] = {}
+    data = data.replace(b"\r\n", b"\n")
+    offset = skip_until = 0
+    for line_number, raw_line in enumerate(data.split(b"\n"), 1):
+        start, offset = offset, offset + len(raw_line) + 1
+        if start < skip_until:
+            continue
+        try:
+            line = raw_line.decode("utf-8")
+            if "\x00" in line or "\ufeff" in line:
+                raise ValueError("invalid character")
+            stripped = line.strip(" \t\r")
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            name, separator, raw_value = line.partition("=")
+            name = name.strip(" \t\r")
+            if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                raise ValueError("invalid assignment")
+            try:
+                loaded[name] = _decode_spindle_env_value(raw_value)
+            except ValueError:
+                pos = start + raw_line.index(b"=") + 1
+                while piece := _SPINDLE_ENV_QUOTED.match(data, pos):
+                    pos = piece.end()
+                skip_until = _SPINDLE_ENV_UNQUOTED.match(data, pos).end()
+                raise
+        except ValueError:
+            if warn:
+                logger.warning(
+                    "spindle: ignored invalid or unsupported assignment in %s at line %d", env_path, line_number
+                )
+    return loaded
+
+
 def _process_env(overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """The exact environment passed to a detached child process."""
+    """The exact environment passed to a detached child process.
+
+    Precedence matches the historical systemd launch: the env file overrides
+    the inherited process environment. A caller's explicit per-spin overrides
+    still win over both, as they did when the service loaded the file itself.
+    """
     process_env = os.environ.copy()
+    process_env.update(_load_spindle_env_file())
     if overrides:
         process_env.update(overrides)
     # This guard belongs only to the explicitly launched store supervisor.
@@ -10359,7 +10509,9 @@ def _kimi_run_version(binary: str) -> tuple[int, str]:
         capture_output=True,
         text=True,
         timeout=_KIMI_VERSION_TIMEOUT,
-        env=_process_env(_kimi_spawn_env(None, False)),
+        # Version probing also executes outside bwrap. Never run loaders
+        # from the env file in this preflight.
+        env=_kimi_contained_spawn_env(_process_env(_kimi_spawn_env(None, False))),
     )
     return result.returncode, result.stdout.strip()
 
@@ -10489,9 +10641,9 @@ def _kimi_bwrap_binary(process_env: Dict[str, str]) -> Optional[str]:
     return resolved
 
 
-def _kimi_contained_spawn_env(env: Optional[Dict[str, str]]) -> Dict[str, str]:
+def _kimi_contained_spawn_env(env: Dict[str, str]) -> Dict[str, str]:
     """Neutralize environment hooks that execute before bwrap creates its namespace."""
-    sanitized = dict(env or {})
+    sanitized = dict(env)
     unsafe_exact = {
         "BASHOPTS",
         "BASH_ENV",
@@ -10503,7 +10655,7 @@ def _kimi_contained_spawn_env(env: Optional[Dict[str, str]]) -> Dict[str, str]:
         "PS4",
         "SHELLOPTS",
     }
-    for key in {*os.environ, *sanitized}:
+    for key in sanitized:
         if key in unsafe_exact or key.startswith(("LD_", "DYLD_", "BASH_FUNC_")):
             sanitized[key] = ""
     return sanitized
@@ -10515,7 +10667,9 @@ def _kimi_spawn_env(
 ) -> Dict[str, str]:
     # Keep the installed binary/config stable during a spool. Catalog or binary
     # updates belong to the interactive CLI, using the real state directory.
-    launch_env = _kimi_contained_spawn_env(env) if contained else dict(env or {})
+    # Preserve only launch overrides here. _spawn_detached merges the env
+    # file and blanks loader/shell hooks before starting the owner and relay.
+    launch_env = dict(env or {})
     launch_env["KIMI_CODE_NO_AUTO_UPDATE"] = "1"
     launch_env["KIMI_CODE_MODEL_CATALOG_REFRESH_ON_START"] = "0"
     launch_env["KIMI_CODE_MODEL_CATALOG_REFRESH_INTERVAL_MS"] = "0"

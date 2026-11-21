@@ -2421,6 +2421,86 @@ class TestExitCodeCapture:
         assert guard not in spindle._process_env({guard: "1"})
 
 
+class TestSpindleEnvironmentFile:
+    """One launch environment serves CLI, MCP and every built-in harness."""
+
+    def test_file_overrides_process_and_explicit_launch_env_wins(self, tmp_path, monkeypatch):
+        env_file = tmp_path / "env"
+        env_file.write_text(
+            "# secrets stay data, not shell\n"
+            "SHARED=from-file\n"
+            'QUOTED="two words"\n'
+            "LITERAL='$NOT_EXPANDED'\n"
+            "DUPLICATE=first\n"
+            "DUPLICATE=second\n"
+        )
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+        monkeypatch.setenv("SHARED", "from-process")
+
+        loaded = spindle._process_env({"EXPLICIT": "yes"})
+        assert loaded["SHARED"] == "from-file"
+        assert loaded["EXPLICIT"] == "yes"
+        assert loaded["QUOTED"] == "two words"
+        assert loaded["LITERAL"] == "$NOT_EXPANDED"
+        assert loaded["DUPLICATE"] == "second"
+        assert spindle._process_env({"SHARED": "from-call"})["SHARED"] == "from-call"
+
+    def test_invalid_lines_never_log_values(self, tmp_path, monkeypatch, caplog):
+        sentinel = "SENTINEL-ENV-VALUE-MUST-NOT-LOG"
+        env_file = tmp_path / "env"
+        env_file.write_text(f"NOT AN ASSIGNMENT {sentinel}\nBROKEN='unterminated {sentinel}\n")
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+
+        with caplog.at_level(logging.WARNING, logger="spindle"):
+            assert "BROKEN" not in spindle._process_env()
+        assert sentinel not in caplog.text
+        assert str(env_file) in caplog.text
+
+    def test_missing_file_is_optional(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", tmp_path / "missing")
+        assert spindle._load_spindle_env_file() == {}
+
+    def test_keeps_interior_quotes_and_skips_unsupported_assignments(self, tmp_path, caplog):
+        env_file = tmp_path / "env"
+        env_file.write_bytes(
+            b'JSON={"a":"b"}\r\n'
+            b'INTERIOR=abc"def"\n'
+            b'ADJACENT="a" "b"\n'
+            b"CONTINUED=first\\\n"
+            b"INSIDE_CONTINUATION=second\n"
+            b"MULTILINE='first\n"
+            b"INSIDE_QUOTE=second\n"
+            b"last'\n"
+            b'ESCAPES="a\\q\\"b"\n'
+            b"TRAILING=kept\\ \n"
+        )
+
+        assert spindle._load_spindle_env_file(env_file) == {
+            "JSON": '{"a":"b"}',
+            "INTERIOR": 'abc"def"',
+            "ESCAPES": 'a\\q"b',
+            "TRAILING": "kept ",
+        }
+        assert [record.args for record in caplog.records] == [(env_file, 3), (env_file, 4), (env_file, 6)]
+
+    def test_invalid_utf8_skips_one_line_and_warns_once_per_file_version(self, tmp_path, monkeypatch, caplog):
+        env_file = tmp_path / "env"
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+        env_file.write_bytes(b"BEFORE=one\nBAD=SECRET_SENTINEL\xff\nAFTER=two\n")
+
+        for _ in range(3):
+            env = spindle._process_env()
+            assert (env["BEFORE"], env["AFTER"]) == ("one", "two")
+            assert "BAD" not in env
+        assert [record.args for record in caplog.records] == [(env_file, 2)]
+
+        env_file.write_bytes(b"BAD=SECRET_SENTINEL\xff\nAFTER=changed\n")
+        assert spindle._process_env()["AFTER"] == "changed"
+        assert [record.args for record in caplog.records] == [(env_file, 2), (env_file, 1)]
+        assert "SECRET_SENTINEL" not in caplog.text
+        assert "0xff" not in caplog.text
+
+
 class TestCancellationTermination:
     @pytest.mark.parametrize("tool_path", ["sync", "async"])
     def test_drop_escalates_and_does_not_leave_sigterm_ignoring_group(self, tmp_path, tool_path):
@@ -4324,6 +4404,31 @@ class TestGeminiHarness:
 
         assert captured_env[0] == {"GEMINI_API_KEY": "test-key"}
 
+    def test_gemini_spin_and_respin_load_key_without_persisting_it(self, tmp_path, monkeypatch):
+        """The built-in Gemini path gets the shared file on both launches."""
+        sentinel = "SENTINEL-GEMINI-FILE-KEY"
+        env_file = tmp_path / "env"
+        env_file.write_text(f"GEMINI_API_KEY={sentinel}\n")
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        captured = []
+
+        def fake_spawn(spool_id, cmd, cwd, env=None):
+            captured.append(spindle._process_env(env))
+            return 12345
+
+        with patch("spindle.SPINDLE_DIR", tmp_path):
+            with patch("spindle._spawn_detached", side_effect=fake_spawn):
+                with patch("spindle._count_running", return_value=0):
+                    first = _gemini_spin_sync("first", str(tmp_path), None, None, None, None, None)
+                    original = _read_spool(first)
+                    original["session_id"] = "gemini-session"
+                    second = spindle._gemini_respin_sync("gemini-session", "again", original)
+
+            assert [item["GEMINI_API_KEY"] for item in captured] == [sentinel, sentinel]
+            assert sentinel not in (tmp_path / f"{first}.json").read_text()
+            assert sentinel not in (tmp_path / f"{second}.json").read_text()
+
     def test_gemini_research_requires_target(self, tmp_path):
         """Gemini research permission must reject missing research_target before spawn."""
         _spin = _detached_spin
@@ -5015,7 +5120,7 @@ class TestKimiHarness:
                     spool_id,
                     command,
                     str(work),
-                    spindle._kimi_contained_spawn_env(None),
+                    spindle._kimi_contained_spawn_env(spindle._process_env()),
                 )
                 spindle._finish_spawn_barrier(spool_id, start=True)
                 deadline = time.monotonic() + 5
@@ -5340,13 +5445,22 @@ class TestKimiHarness:
         assert "You are a math tutor" in combined
         assert "What is 2+2?" in combined
 
-    def test_kimi_spin_passes_env(self, tmp_path):
-        """Kimi spin should pass env to _spawn_detached."""
+    def test_kimi_spin_passes_sanitized_env_to_child(self, tmp_path, monkeypatch):
+        """The detached launcher blanks hooks from every environment source."""
+        env_file = tmp_path / "env"
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", env_file)
+        monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+        monkeypatch.setenv("GCONV_PATH", "/process/conversion")
         captured_env = []
+        spawn_detached = spindle._spawn_detached
 
         def fake_spawn(spool_id, cmd, cwd, env=None):
-            captured_env.append(env)
-            return 12345
+            # Edit the file after preflight, so the final merge must enforce the filter.
+            env_file.write_text("LD_LIBRARY_PATH=/file/library\nFILE_SETTING=kept\nKIMI_API_KEY=file-key\n")
+            with patch("spindle.subprocess.Popen", return_value=MagicMock(pid=12345)) as popen:
+                pid = spawn_detached(spool_id, ["/bin/true"], cwd, env)
+            captured_env.append(popen.call_args.kwargs["env"])
+            return pid
 
         with patch("spindle.SPINDLE_DIR", tmp_path):
             with patch("spindle._spawn_detached", side_effect=fake_spawn):
@@ -5372,6 +5486,9 @@ class TestKimiHarness:
                     )
 
         assert captured_env[0]["KIMI_API_KEY"] == "test-key"
+        assert captured_env[0]["FILE_SETTING"] == "kept"
+        assert captured_env[0]["LD_LIBRARY_PATH"] == ""
+        assert captured_env[0]["GCONV_PATH"] == ""
         assert captured_env[0]["LD_PRELOAD"] == ""
         assert captured_env[0]["LD_AUDIT"] == ""
         assert captured_env[0]["BASH_ENV"] == ""
@@ -5610,12 +5727,15 @@ class TestKimiHarness:
         source.mkdir()
         worktree.mkdir()
         captured = {}
+        spawn_detached = spindle._spawn_detached
 
         def fake_spawn(spool_id, cmd, cwd, env=None):
             captured["cmd"] = list(cmd)
             captured["cwd"] = cwd
-            captured["env"] = env
-            return 12345
+            with patch("spindle.subprocess.Popen", return_value=MagicMock(pid=12345)) as popen:
+                pid = spawn_detached(spool_id, ["/bin/true"], cwd, env)
+            captured["env"] = popen.call_args.kwargs["env"]
+            return pid
 
         original_spool = {
             "id": "kimi-original",
@@ -12787,6 +12907,12 @@ def _make_profile(root, name, config):
 class TestProfiles:
     """Tests for the lodged-profile feature (base harness + overrides)."""
 
+    @pytest.fixture(autouse=True)
+    def env_file(self, tmp_path, monkeypatch):
+        path = tmp_path / "env"
+        monkeypatch.setattr(spindle, "SPINDLE_ENV_FILE", path)
+        return path
+
     @pytest.fixture
     def profiles_root(self, tmp_path, monkeypatch):
         """Isolate the canonical profiles root to a per-test tmp dir.
@@ -12854,9 +12980,39 @@ class TestProfiles:
         assert _resolve_profile_value("${MY_TOKEN}", "p") == "secret-123"
         assert _resolve_profile_value("prefix-${MY_TOKEN}-suffix", "p") == "prefix-secret-123-suffix"
 
-    def test_resolve_env_var_unset_left_literal(self, monkeypatch):
+    def test_resolve_env_var_unset_fails_with_profile_variable_and_file(self, monkeypatch, env_file):
         monkeypatch.delenv("DEFINITELY_UNSET_VAR", raising=False)
-        assert _resolve_profile_value("${DEFINITELY_UNSET_VAR}", "p") == "${DEFINITELY_UNSET_VAR}"
+        with pytest.raises(ValueError) as exc:
+            _resolve_profile_value("${DEFINITELY_UNSET_VAR}", "p")
+        message = str(exc.value)
+        assert "p" in message
+        assert "DEFINITELY_UNSET_VAR" in message
+        assert str(env_file) in message
+
+    def test_resolve_env_var_from_shared_file(self, monkeypatch, env_file):
+        monkeypatch.delenv("FILE_ONLY_TOKEN", raising=False)
+        env_file.write_text("FILE_ONLY_TOKEN=from-file\n")
+        assert _resolve_profile_value("${FILE_ONLY_TOKEN}", "p") == "from-file"
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            {"base_url": "${MISSING_PROFILE_VALUE}"},
+            {"api_key": "${MISSING_PROFILE_VALUE}"},
+            {"config_dir": "${MISSING_PROFILE_VALUE}"},
+            {"env": {"EXTRA": "${MISSING_PROFILE_VALUE}"}},
+            {"extra_args": ["${MISSING_PROFILE_VALUE}"]},
+        ],
+    )
+    def test_every_resolved_profile_field_fails_on_missing_variable(self, profiles_root, monkeypatch, env_file, config):
+        monkeypatch.delenv("MISSING_PROFILE_VALUE", raising=False)
+        _make_profile(profiles_root, "missing", config)
+        with pytest.raises(ValueError) as exc:
+            _resolve_profile_overrides(_load_profile("missing"))
+        message = str(exc.value)
+        assert "missing" in message
+        assert "MISSING_PROFILE_VALUE" in message
+        assert str(env_file) in message
 
     def test_resolve_non_string_passthrough(self):
         assert _resolve_profile_value(42, "p") == 42
@@ -12926,6 +13082,19 @@ class TestProfiles:
         ov = _resolve_profile_overrides(_load_profile("flagsonly"))
         assert "CLAUDE_CONFIG_DIR" not in ov["env"]
         assert "ANTHROPIC_BASE_URL" not in ov["env"]
+
+    def test_config_dir_creation_warning_never_logs_resolved_file_value(self, profiles_root, env_file, caplog):
+        sentinel = "SENTINEL-RESOLVED-CONFIG-DIR-MUST-NOT-LOG"
+        env_file.write_text(f"PROFILE_CONFIG_DIR=/proc/{sentinel}/claude\n")
+        _make_profile(profiles_root, "alt", {"config_dir": "${PROFILE_CONFIG_DIR}"})
+
+        with caplog.at_level(logging.WARNING, logger="spindle"):
+            overrides = _resolve_profile_overrides(_load_profile("alt"))
+
+        assert overrides["env"]["CLAUDE_CONFIG_DIR"].endswith(sentinel + "/claude")
+        assert sentinel not in caplog.text
+        assert "profile alt" in caplog.text
+        assert "could not create resolved config_dir" in caplog.text
 
     def test_base_url_non_claude_raises(self, profiles_root):
         _make_profile(profiles_root, "weird", {"harness": "codex", "base_url": "https://x"})
@@ -13043,6 +13212,39 @@ class TestProfiles:
         assert "error" in parsed
         assert "base_url" in parsed["error"]
 
+    def test_missing_profile_variable_refuses_before_spool_creation(
+        self, profiles_root, tmp_path, monkeypatch, env_file
+    ):
+        monkeypatch.delenv("MISSING_LAUNCH_KEY", raising=False)
+        _make_profile(profiles_root, "missing", {"api_key": "${MISSING_LAUNCH_KEY}"})
+        before = set(spindle.SPINDLE_DIR.iterdir())
+
+        result = asyncio.run(self._spin()("x", harness="missing", working_dir=str(tmp_path)))
+
+        parsed = json.loads(result)
+        assert "MISSING_LAUNCH_KEY" in parsed["error"]
+        assert "missing" in parsed["error"]
+        assert str(env_file) in parsed["error"]
+        assert set(spindle.SPINDLE_DIR.iterdir()) == before
+
+    def test_cli_missing_profile_variable_exits_before_spin(
+        self, profiles_root, tmp_path, monkeypatch, env_file, capsys
+    ):
+        monkeypatch.delenv("MISSING_CLI_KEY", raising=False)
+        _make_profile(profiles_root, "missing-cli", {"api_key": "${MISSING_CLI_KEY}"})
+        argv = ["spindle", "spin", "x", "--harness", "missing-cli", "--working-dir", str(tmp_path)]
+
+        with patch.object(spindle.sys, "argv", argv):
+            with patch.object(spindle, "_spin_sync", side_effect=AssertionError("must not launch")):
+                with pytest.raises(SystemExit) as exc:
+                    spindle.main()
+
+        assert exc.value.code == 1
+        message = json.loads(capsys.readouterr().out)["error"]
+        assert "missing-cli" in message
+        assert "MISSING_CLI_KEY" in message
+        assert str(env_file) in message
+
     def test_builtin_wins_collision(self, profiles_root, tmp_path, caplog):
         # A profile named like a built-in must not shadow it.
         _make_profile(
@@ -13151,13 +13353,42 @@ class TestProfiles:
         # Non-profile respin does not re-specify --model (legacy behavior).
         assert "--model" not in captured["cmd"]
 
+    def test_respin_missing_profile_variable_refuses_before_spool_creation(
+        self, profiles_root, tmp_path, monkeypatch, env_file
+    ):
+        monkeypatch.delenv("MISSING_RESPIN_KEY", raising=False)
+        _make_profile(profiles_root, "alt", {"api_key": "${MISSING_RESPIN_KEY}"})
+        _write_spool(
+            "missing-respin-source",
+            {
+                "id": "missing-respin-source",
+                "status": "complete",
+                "session_id": "missing-respin-session",
+                "profile": "alt",
+                "env": None,
+                "working_dir": str(tmp_path),
+                "harness": "claude-code",
+                "created_at": datetime.now().isoformat(),
+            },
+        )
+        before = set(spindle.SPINDLE_DIR.iterdir())
+
+        result = _respin_sync("missing-respin-source", "again")
+
+        assert result.startswith("Error:")
+        assert "alt" in result
+        assert "MISSING_RESPIN_KEY" in result
+        assert str(env_file) in result
+        assert set(spindle.SPINDLE_DIR.iterdir()) == before
+
     # --- secret handling ---------------------------------------------------
 
-    def test_resolved_secret_never_persisted(self, profiles_root, tmp_path, monkeypatch):
+    def test_resolved_secret_never_persisted(self, profiles_root, tmp_path, monkeypatch, env_file):
         """A profile-resolved secret reaches the spawned child but is never
         written to the spool JSON, nor surfaced via spool_info / spool_export."""
         sentinel = "SENTINEL-SECRET-DO-NOT-PERSIST-9f3a2b"
-        monkeypatch.setenv("ALT_KEY", sentinel)
+        monkeypatch.delenv("ALT_KEY", raising=False)
+        env_file.write_text(f"ALT_KEY={sentinel}\n")
         _make_profile(
             profiles_root,
             "alt",
@@ -13339,6 +13570,33 @@ class TestProfiles:
         assert called_profiles.count("alt") == 3
 
     # --- retry profile re-resolution --------------------------------------
+
+    def test_retry_missing_profile_variable_refuses_before_spool_creation(
+        self, profiles_root, tmp_path, monkeypatch, env_file
+    ):
+        monkeypatch.delenv("MISSING_RETRY_KEY", raising=False)
+        _make_profile(profiles_root, "alt", {"api_key": "${MISSING_RETRY_KEY}"})
+        _write_spool(
+            "retry-source",
+            {
+                "id": "retry-source",
+                "status": "error",
+                "profile": "alt",
+                "working_dir": str(tmp_path),
+                "harness": "claude-code",
+                "created_at": datetime.now().isoformat(),
+            },
+        )
+        before = set(spindle.SPINDLE_DIR.iterdir())
+        with patch("spindle._spawn_detached") as spawn:
+            result = asyncio.run(spool_retry.fn("retry-source"))
+
+        assert result.startswith("Error:")
+        assert "profile 'alt'" in result
+        assert "MISSING_RETRY_KEY" in result
+        assert str(env_file) in result
+        assert set(spindle.SPINDLE_DIR.iterdir()) == before
+        spawn.assert_not_called()
 
     def test_retry_reresolves_profile_secret_not_persisted(self, profiles_root, tmp_path, monkeypatch):
         """Retrying a profile spool re-resolves the alt endpoint/key/model/extra_args
