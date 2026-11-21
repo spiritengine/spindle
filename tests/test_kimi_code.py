@@ -370,7 +370,7 @@ def test_kimi_version_probe_blanks_env_file_hooks(tmp_path, monkeypatch):
     assert spindle._kimi_run_version("/test/kimi") == (0, "2.7.0")
 
 
-def test_kimi_launch_recovery_clears_previous_boot_and_reused_pid_locks(kimi_box_files, monkeypatch):
+def test_kimi_launch_recovery_clears_previous_boot_and_reused_pid_locks(kimi_box_files):
     import os
     import uuid
 
@@ -402,12 +402,10 @@ def test_kimi_launch_recovery_clears_previous_boot_and_reused_pid_locks(kimi_box
 
     host = locks / "interactive.lock"
     host.write_text(json.dumps({"hostname": "host", "pid": 1}))
-    legacy = locks / "legacy.lock"
-    legacy.write_text(json.dumps({"hostname": "spindle-kimi-" + uuid.uuid4().hex, "pid": 1}))
-    monkeypatch.setattr(kimi_box, "_legacy_sweep_allowed", lambda: False)
-
+    unregistered = locks / "unregistered.lock"
+    unregistered.write_text(json.dumps({"hostname": f"spindle-kimi-v1-{uuid.uuid4().hex}", "pid": 1}))
     preserved = {
-        lock: lock.read_bytes() for lock in (live_relay, live_box, other_namespace, other_machine, host, legacy)
+        lock: lock.read_bytes() for lock in (live_relay, live_box, other_namespace, other_machine, host, unregistered)
     }
     kimi_box._recover_stale_locks(state, registry, scope)
     assert after_reboot.read_bytes() == b""
@@ -415,10 +413,50 @@ def test_kimi_launch_recovery_clears_previous_boot_and_reused_pid_locks(kimi_box
     assert len(list(registry.iterdir())) == 4
     assert {lock: lock.read_bytes() for lock in preserved} == preserved
 
-    monkeypatch.setattr(kimi_box, "_legacy_sweep_allowed", lambda: True)
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_kimi_recovery_explains_invalid_sessions_directory(kimi_box_files, symlink):
+    from spindle import kimi_box
+
+    work, state, _, _ = kimi_box_files
+    path = state / "locks/sessions"
+    if symlink:
+        path.symlink_to(work, target_is_directory=True)
+    else:
+        path.touch()
+    with pytest.raises(ValueError, match=f"{path} must be a directory.*Remove the stray entry"):
+        kimi_box._retire_locks(state, lambda _: True)
+
+
+def test_kimi_cleanup_skips_unopenable_lock_and_retires_record(kimi_box_files, monkeypatch, capsys):
+    import uuid
+
+    from spindle import kimi_box
+
+    _, state, _, _ = kimi_box_files
+    registry = state / ".spindle-relays"
+    registry.mkdir()
+    scope = {**kimi_box._relay_scope(), "machine": "test-machine"}
+    hostname = f"spindle-kimi-v1-{uuid.uuid4().hex}"
+    record = registry / f"{hostname}.json"
+    record.write_text(json.dumps({**scope, "boot": str(uuid.uuid4())}))
+    sessions = state / "locks/sessions"
+    sessions.mkdir()
+    (sessions / "unreadable.lock").touch()
+    lock = sessions / "owned.lock"
+    lock.write_text(json.dumps({"hostname": hostname, "pid": 1}))
+    real_open = kimi_box.os.open
+
+    def open_entry(path, *args, **kwargs):
+        if path == "unreadable.lock":
+            raise PermissionError(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(kimi_box.os, "open", open_entry)
     kimi_box._recover_stale_locks(state, registry, scope)
-    assert legacy.read_bytes() == b""
-    assert host.read_bytes() == preserved[host]
+    assert lock.read_bytes() == b""
+    assert not record.exists()
+    assert not capsys.readouterr().err
 
 
 @pytest.mark.ns_required

@@ -441,8 +441,7 @@ recovery.
 The shared `careful` string remains an API compatibility input. It is not a
 claim about Kimi's behavior. Each spool records the actual boundary, execution
 directory, and writable paths. `respin` recomputes the narrow write set and
-refuses if a recorded path has been substituted or would widen. Older Code 2.x
-records with a whole-state mount resume with the narrower set. Spindle relays
+refuses if a recorded path has been substituted or would widen. Spindle relays
 termination to the contained CLI so it can release its session lock.
 
 Writable paths may be located beneath `/tmp`, but cannot equal or replace the

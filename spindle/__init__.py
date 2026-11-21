@@ -11434,14 +11434,6 @@ def _kimi_respin_sync(
             )
             if recorded_paths is not None and not isinstance(recorded_paths, list):
                 return "Error: original Kimi spool has invalid filesystem boundary metadata"
-            state_dir = str(_kimi_share_dir(process_env, execution_cwd))
-            if recorded_paths and recorded_paths[-1] == state_dir:
-                # Code 2 records before selective mounts ended in the whole
-                # state directory. Retain the same project and output paths.
-                recorded_paths = [
-                    *recorded_paths[:-1],
-                    *(str(Path(state_dir) / name) for name in (*_KIMI_STATE_DIRS, *_KIMI_STATE_FILES)),
-                ]
             if recorded_paths is not None and recorded_paths != computed_paths:
                 return (
                     "Error: Kimi boundary paths changed since the original spin; "

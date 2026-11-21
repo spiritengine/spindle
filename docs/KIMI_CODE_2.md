@@ -152,7 +152,7 @@ Kimi installation, and rejects symlinks for the six state mounts.
 The box also isolates host PID, IPC, and UTS namespaces, gives each run private
 `/tmp` and `/run`, and shares the network. Localhost and abstract Unix sockets
 remain reachable. Respin checks the recorded project and output paths for changes
-and narrows previous Code 2.x whole-state mounts to the six entries above.
+and requires the recorded write paths to match the current boundary.
 
 Each contained run gets its own hostname. Kimi treats locks with a different
 hostname as occupied, which prevents box-local PIDs from being mistaken for
@@ -171,11 +171,9 @@ root. Each identity includes a PID and its Linux process start time. On
 launch, a matching machine ID and an older boot ID prove those processes
 are gone. Within the same boot and PID namespace, both processes must be
 absent, dead, or replaced at their PIDs before recovery retires the lock.
-The registry stays outside the box's writable mounts. UUID-only locks from
-the previous relay have no identity record. For those, recovery requires a
-view of the initial PID namespace with no visible relay, matching box, or
-Kimi process. Locks with unrecognized hostnames, including the old PID 2
-locks that used the host's name, remain under Kimi's control.
+The registry stays outside the box's writable mounts. Recovery leaves locks
+without a matching registry record alone, even when their hostname starts
+with `spindle-kimi-`.
 
 Kimi also uses the
 namespace hostname in its OAuth device-name header. Existing device IDs remain

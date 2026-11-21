@@ -31,7 +31,6 @@ def is_relay_command(command: list[str]) -> bool:
 
 
 RELAY_HOSTNAME = re.compile(r"spindle-kimi-v1-[0-9a-f]{32}")
-LEGACY_HOSTNAME = re.compile(r"spindle-kimi-[0-9a-f]{32}")
 
 
 def _process_stat(pid: int) -> tuple[str, str]:
@@ -81,35 +80,6 @@ def _relay_is_gone(record: object, scope: dict) -> bool:
     return _process_is_gone(record.get("relay")) and _process_is_gone(record.get("box"))
 
 
-def _legacy_sweep_allowed() -> bool:
-    """Old UUID-only hostnames can be attributed only with a host process view."""
-    # Linux reserves this proc namespace inode for the initial PID namespace.
-    # A child namespace cannot establish that no legacy relay is visible.
-    try:
-        if os.readlink("/proc/self/ns/pid") != "pid:[4026531836]":
-            return False
-        for process in Path("/proc").iterdir():
-            if not process.name.isdecimal() or int(process.name) == os.getpid():
-                continue
-            try:
-                args = (process / "cmdline").read_bytes().split(b"\0")
-                if (
-                    any(arg.endswith(b"/kimi_box.py") for arg in args[:3])
-                    or any(arg.startswith(b"spindle-kimi-") for arg in args)
-                    or (args and Path(os.fsdecode(args[0])).name in {"kimi", "kimi-code"})
-                ):
-                    # Keep all UUID-only locks while a legacy relay could still
-                    # own one, including a CLI whose monitor is exiting.
-                    return False
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return False
-    except OSError:
-        return False
-    return True
-
-
 def _retire_locks(state: Path, should_retire: Callable[[str], bool]) -> bool:
     """Make matching dead locks reclaimable by Kimi itself.
 
@@ -129,12 +99,20 @@ def _retire_locks(state: Path, should_retire: Callable[[str], bool]) -> bool:
             session_fd = os.open("sessions", directory_flags, dir_fd=locks_fd)
         except FileNotFoundError:
             return True
+        except NotADirectoryError as exc:
+            raise ValueError(
+                f"{state / 'locks/sessions'} must be a directory. Remove the stray entry to repair it."
+            ) from exc
         stack.callback(os.close, session_fd)
         for name in os.listdir(session_fd):
             if not name.endswith((".lock", ".lock.reclaim")):
                 continue
             try:
                 fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=session_fd)
+            except OSError:
+                # Unopenable entries cannot be Kimi's user-owned 0600 locks.
+                continue
+            try:
                 try:
                     info = os.fstat(fd)
                     if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
@@ -146,7 +124,7 @@ def _retire_locks(state: Path, should_retire: Callable[[str], bool]) -> bool:
                             os.ftruncate(fd, 0)
                 finally:
                     os.close(fd)
-            except (FileNotFoundError, ValueError, RecursionError):
+            except (ValueError, RecursionError):
                 continue
             except OSError as exc:
                 complete = False
@@ -171,12 +149,7 @@ def _recover_stale_locks(state: Path, registry: Path, scope: dict) -> None:
         if _relay_is_gone(record, scope):
             stale[hostname] = record_path
 
-    def should_retire(hostname: str) -> bool:
-        # Inspect the process table after reading the legacy holder from its
-        # open inode. A previously checked lock could have been replaced.
-        return hostname in stale or bool(LEGACY_HOSTNAME.fullmatch(hostname) and _legacy_sweep_allowed())
-
-    if _retire_locks(state, should_retire):
+    if _retire_locks(state, stale.__contains__):
         for record_path in stale.values():
             record_path.unlink(missing_ok=True)
 

@@ -5769,7 +5769,7 @@ class TestKimiHarness:
             "filesystem_boundary": {
                 "kind": "bwrap",
                 "root": "read-only",
-                "writable_paths": [str(worktree), str(kimi_state)],
+                "writable_paths": [str(worktree), *_kimi_state_mounts(kimi_state)],
                 "readable_rebinds": [],
                 "private_tmp": True,
                 "private_run": True,
@@ -5807,10 +5807,7 @@ class TestKimiHarness:
         assert captured["env"]["SHELLOPTS"] == ""
         assert captured["env"]["PS4"] == ""
         assert spool["execution_cwd"] == str(worktree.resolve())
-        assert spool["filesystem_boundary"] == {
-            **original_spool["filesystem_boundary"],
-            "writable_paths": [str(worktree), *_kimi_state_mounts(kimi_state)],
-        }
+        assert spool["filesystem_boundary"] == original_spool["filesystem_boundary"]
 
     def test_kimi_legacy_respin_refuses(self, tmp_path):
         with patch("spindle._try_reserve_slot_and_create") as reserve:
@@ -5847,7 +5844,7 @@ class TestKimiHarness:
             "filesystem_boundary": {
                 "kind": "bwrap",
                 "root": "read-only",
-                "writable_paths": [str(work), str(kimi_state)],
+                "writable_paths": [str(work), *_kimi_state_mounts(kimi_state)],
                 "readable_rebinds": [],
                 "private_tmp": True,
                 "private_run": True,
