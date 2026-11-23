@@ -6452,6 +6452,7 @@ class TestSpawnFailureRecovery:
             with patch("spindle._count_running", return_value=0):
                 with (
                     patch("spindle._kimi_validate_model", return_value=None),
+                    patch("spindle._kimi_binary", return_value="kimi"),
                     patch("spindle._kimi_binary_error", return_value=None),
                     patch("spindle._kimi_bwrap_binary", return_value="/usr/bin/bwrap"),
                     patch("spindle._spawn_detached", side_effect=FileNotFoundError("kimi not found")),
@@ -6519,6 +6520,7 @@ class TestSpawnFailureRecovery:
                                         }
                                         with (
                                             patch("spindle._kimi_validate_model", return_value=None),
+                                            patch("spindle._kimi_binary", return_value="kimi"),
                                             patch("spindle._kimi_binary_error", return_value=None),
                                             patch("spindle._kimi_bwrap_binary", return_value="/usr/bin/bwrap"),
                                         ):
@@ -11575,6 +11577,7 @@ class TestReviewTagTimeout:
             result = _gemini_spin_sync("review task", str(tmp_path), None, None, explicit, "review", None)
         else:
             monkeypatch.setattr(spindle, "_kimi_validate_model", lambda *_args: None)
+            monkeypatch.setattr(spindle, "_kimi_binary", lambda: "kimi")
             monkeypatch.setattr(spindle, "_kimi_binary_error", lambda *_args: None)
             result = _kimi_spin_sync(
                 "review task",
@@ -11700,6 +11703,7 @@ class TestReviewTagTimeout:
             result = spindle._gemini_respin_sync("session", "continue", original)
         else:
             monkeypatch.setattr(spindle, "_kimi_validate_model", lambda *_args: None)
+            monkeypatch.setattr(spindle, "_kimi_binary", lambda: "kimi")
             monkeypatch.setattr(spindle, "_kimi_binary_error", lambda *_args: None)
             result = _kimi_respin_sync("session", "continue", original)
 
@@ -11739,6 +11743,7 @@ class TestReviewTagTimeout:
             result = spindle._gemini_respin_sync("session", "continue", original)
         else:
             monkeypatch.setattr(spindle, "_kimi_validate_model", lambda *_args: None)
+            monkeypatch.setattr(spindle, "_kimi_binary", lambda: "kimi")
             monkeypatch.setattr(spindle, "_kimi_binary_error", lambda *_args: None)
             result = _kimi_respin_sync("session", "continue", original)
 
@@ -11778,6 +11783,7 @@ class TestReviewTagTimeout:
             monkeypatch.setattr(spindle, "_codex_sandbox_refusal", lambda *_args: None)
         elif harness == "kimi":
             monkeypatch.setattr(spindle, "_kimi_validate_model", lambda *_args: None)
+            monkeypatch.setattr(spindle, "_kimi_binary", lambda: "kimi")
             monkeypatch.setattr(spindle, "_kimi_binary_error", lambda *_args: None)
 
         result = asyncio.run(spindle.spool_retry.fn("original"))
