@@ -12,6 +12,7 @@ A per-store supervisor reconciles durable spool state after callers exit.
 """
 
 import asyncio
+import errno
 import fcntl
 import getpass
 import hashlib
@@ -1746,22 +1747,25 @@ def _spool_record_or_none(path, value) -> Optional[dict]:
     return None
 
 
-def _read_spool(spool_id: str) -> Optional[dict]:
+_SPOOL_READ_FAILED = object()
+
+
+def _read_spool(spool_id: str, *, unreadable=None):
     """Read spool data from disk.
 
-    Returns whatever the file parses to, object or not: custody and repair
-    code tell a record that is not a JSON object apart from a missing one.
-    Lookups on behalf of callers go through _lookup_spool, which does not.
+    Custody and repair read the parsed value as-is, with None for a missing
+    or unreadable file. Ordinary lookups supply a distinct fallback so they
+    can report parsed null.
     """
     path = _get_spool_path(spool_id)
     if not path.exists():
-        return None
+        return unreadable
 
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
     except (json.JSONDecodeError, IOError):
-        return None
+        return unreadable
 
 
 def _lookup_spool(spool_id: str) -> Optional[dict]:
@@ -1776,8 +1780,8 @@ def _lookup_spool(spool_id: str) -> Optional[dict]:
     an archived record can be restored but cannot move away from live again.
     """
     path = _get_spool_path(spool_id)
-    spool = _read_spool(spool_id)
-    if spool is not None:
+    spool = _read_spool(spool_id, unreadable=_SPOOL_READ_FAILED)
+    if spool is not _SPOOL_READ_FAILED:
         return _spool_record_or_none(path, spool)
     with archive_location_guard(SPINDLE_DIR) as present:
         if not present:
@@ -1786,8 +1790,8 @@ def _lookup_spool(spool_id: str) -> Optional[dict]:
             archived = _read_archived_spool(spool_id)
             if archived is not None:
                 return archived
-        spool = _read_spool(spool_id)
-        return _spool_record_or_none(path, spool) if spool is not None else None
+        spool = _read_spool(spool_id, unreadable=_SPOOL_READ_FAILED)
+        return _spool_record_or_none(path, spool) if spool is not _SPOOL_READ_FAILED else None
 
 
 def _get_lock_path(spool_id: str) -> Path:
@@ -4879,13 +4883,19 @@ def _drop_live_tree(live: Path, archived: Path) -> None:
     except FileNotFoundError:
         return
     if stat.S_ISDIR(info.st_mode):
-        for entry in os.scandir(live):
-            _drop_live_tree(Path(entry.path), archived / entry.name)
-        if os.path.lexists(archived):
-            try:
-                os.rmdir(live)
-            except OSError:
-                pass  # it holds something the archive does not: keep it
+        try:
+            archived_info = os.lstat(archived)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(archived_info.st_mode):
+            return
+        for entry in os.scandir(archived):
+            _drop_live_tree(live / entry.name, Path(entry.path))
+        try:
+            os.rmdir(live)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
     elif _same_file(live, archived):
         os.unlink(live)
 
@@ -5264,18 +5274,24 @@ def _prune_archived_spools(cutoff: datetime) -> None:
             # the live store, which records that stay should not get.
             if not _archived_spool_prunable(spool_id, _read_archived_spool(spool_id), cutoff):
                 continue
-            with _spool_lock(spool_id, blocking=False) as acquired:
-                if not acquired or os.path.lexists(_get_spool_path(spool_id)):
-                    continue  # busy, or back in the live store, whose sweep decides
-                record = _read_archived_spool(spool_id)
-                if not _archived_spool_prunable(spool_id, record, cutoff):
+            with _mailbox_guard_if_present(spool_id) as guard_held:
+                if not guard_held:
                     continue
-                identity_path = Path(entry.path) / _get_owner_identity_path(spool_id).name
-                owned = "owner_episode" in record or _read_owner_identity_file(identity_path) is not None
-                _retire_archived_copy(spool_id)
-                if owned:
-                    _get_transcript_path(spool_id).unlink(missing_ok=True)
-                _get_lock_path(spool_id).unlink(missing_ok=True)
+                with _spool_lock(spool_id, blocking=False) as acquired:
+                    if not acquired or os.path.lexists(_get_spool_path(spool_id)):
+                        continue  # busy, or back in the live store, whose sweep decides
+                    record = _read_archived_spool(spool_id)
+                    if not _archived_spool_prunable(spool_id, record, cutoff):
+                        continue
+                    identity_path = Path(entry.path) / _get_owner_identity_path(spool_id).name
+                    owned = "owner_episode" in record or _read_owner_identity_file(identity_path) is not None
+                    # Until retirement, a retry can still identify every matching
+                    # live link from an interrupted archive or restore.
+                    _drop_live_copies(spool_id)
+                    if owned:
+                        _get_transcript_path(spool_id).unlink(missing_ok=True)
+                    _retire_archived_copy(spool_id)
+                    _get_lock_path(spool_id).unlink(missing_ok=True)
         except Exception as exc:
             logger.warning("spindle: could not prune archived spool %s: %s", spool_id, exc)
 
@@ -9578,6 +9594,17 @@ If status is `incomplete` and work is worth continuing, create a brief for the r
     )
 
 
+def _session_transcript_paths(spool_id: str, session_id: str) -> Generator[Path, None, None]:
+    """Prefer the requested run, then live and archived siblings of its session."""
+    own = _get_transcript_path(spool_id)
+    yield own
+    if own.parent.is_dir():
+        for sibling in _list_spools(include_archived=True):
+            sibling_id = sibling.get("id")
+            if sibling_id and sibling_id != spool_id and sibling.get("session_id") == session_id:
+                yield _get_transcript_path(sibling_id)
+
+
 @mcp.tool()
 async def spool_info(spool_id: str) -> str:
     """
@@ -9601,17 +9628,19 @@ async def spool_info(spool_id: str) -> str:
 
     # Add transcript availability info
     if spool.get("session_id"):
-        # Any spool with the session names the transcript, as before; an
-        # archived spool with no live sibling is its own match.
-        original_spool = _find_spool_by_session(spool["session_id"]) or spool
-        if original_spool:
-            transcript_path = _get_transcript_path(original_spool["id"])
-            spool["_transcript_available"] = transcript_path.exists()
-            if transcript_path.exists():
-                try:
-                    spool["_transcript_size"] = len(transcript_path.read_text())
-                except IOError:
-                    spool["_transcript_size"] = "error"
+        spool["_transcript_available"] = False
+        for path in _session_transcript_paths(spool.get("id", spool_id), spool["session_id"]):
+            if not path.is_file():
+                continue
+            try:
+                size = len(path.read_text())
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                size = "error"
+            spool["_transcript_available"] = True
+            spool["_transcript_size"] = size
+            break
 
     # Surface Claude Code background-task state. Wedged bg tasks (e.g. a pgrep
     # loop that matches the parent claude command line) keep a spool running

@@ -949,7 +949,7 @@ Environment variables:
 | `SPINDLE_UNSPOOL_MAX_CHARS` | `50000` | Results longer than this are truncated to head+tail by `unspool()` |
 | `SPINDLE_UNSPOOL_HEAD_CHARS` | `12000` | Chars kept from the start of a truncated result |
 | `SPINDLE_UNSPOOL_TAIL_CHARS` | `12000` | Chars kept from the end of a truncated result |
-| `SPINDLE_SPOOL_RETENTION_HOURS` | unset (keep everything) | Optional limit: hours after creation before a finished spool's record and captures are deleted, archived ones included. Spools still running, holding a preserved shard, or owing cleanup are kept regardless. Looking up a missing spool names the limit, or says none is set |
+| `SPINDLE_SPOOL_RETENTION_HOURS` | unset (keep everything) | Optional limit in hours after creation before a finished spool's record and captures are deleted, archived ones included. Spools still running, holding a preserved shard, or owing cleanup are kept regardless. When the record is absent, `Unknown spool_id` and respin's `No spool found for handle` messages name the configured limit or say none is set. Reap returns structured diagnostics such as `empty_store` and `unknown_spool`. |
 
 Storage location: `~/.spindle/spools/`, or `$SPINDLE_HOME/spools/` when set.
 The optional `$SPINDLE_HOME/env` file supplies child-process environment

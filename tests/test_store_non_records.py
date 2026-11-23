@@ -173,6 +173,26 @@ def test_a_non_record_is_reported_once_per_process_with_its_path(caplog):
     assert "not a spool record" in reports[0].getMessage()
 
 
+@pytest.mark.parametrize(("contents", "warnings"), [("null", 1), ("[]", 1), ("{", 0)])
+def test_direct_lookup_validates_live_json_before_archive_fallback(caplog, contents, warnings):
+    sid = "shadowed"
+    archived = store() / "archive" / sid
+    archived.mkdir(parents=True)
+    (archived / f"{sid}.json").write_text(json.dumps({"id": sid, "status": "complete"}))
+    path = spindle._get_spool_path(sid)
+    path.write_text(contents)
+    raw = spindle._read_spool(sid)
+    assert raw == ([] if contents == "[]" else None)
+    assert warnings_naming(caplog, str(path)) == []
+    for _ in range(2):
+        assert asyncio.run(tool("unspool")(sid)).startswith(f"Error: Unknown spool_id '{sid}'")
+        assert len(warnings_naming(caplog, str(path))) == warnings
+    spindle._list_spools()
+    assert len(warnings_naming(caplog, str(path))) == warnings
+    path.unlink()
+    assert spindle._lookup_spool(sid) == {"id": sid, "status": "complete"}
+
+
 def test_each_non_record_file_is_reported_once(caplog):
     caplog.set_level(logging.WARNING, logger="spindle")
     for name, shape in (("export", "list"), ("stray", "number")):

@@ -11,6 +11,7 @@ SPOOL_ARCHIVE_AFTER_SECONDS in spindle/__init__.py.
 """
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -606,17 +607,25 @@ def test_a_crash_at_every_step_of_a_restore_loses_nothing(kind, episode):
     assert tree_bytes(store(), sid) == files
 
 
-def test_a_crash_while_pruning_an_archived_record_leaves_it_whole_or_gone(monkeypatch):
+@pytest.mark.parametrize("owned", [False, True], ids=["unowned", "owned"])
+def test_a_crash_while_pruning_an_archived_record_leaves_it_whole_or_gone(monkeypatch, episode, owned):
     monkeypatch.setattr(spindle, "SPOOL_RETENTION_HOURS", 24)
     cutoff = datetime.now() - timedelta(hours=24)
     step = 0
     while True:
         step += 1
         sid = f"prune{step}"
-        record = legacy(sid)
+        record = episode(sid) if owned else legacy(sid)
+        record["created_at"] = "2000-01-01T00:00:00"
+        spindle._write_spool(sid, record)
+        transcript = spindle._get_transcript_path(sid)
+        transcript.parent.mkdir(exist_ok=True)
+        transcript.write_text("saved transcript")
+        age_spool(sid)
         files = tree_bytes(store(), sid)
         archive(sid)
         if not crash_at(step, lambda: spindle._prune_archived_spools(cutoff)):
+            assert transcript.exists() == (not owned)
             break
         if archived_dir(sid).exists():
             assert_whole(sid, record, files)
@@ -626,7 +635,101 @@ def test_a_crash_while_pruning_an_archived_record_leaves_it_whole_or_gone(monkey
         assert spindle._lookup_spool(sid) is None
         assert not archived_dir(sid).exists()
         assert list((store() / ".archive-work").iterdir()) == []
+        assert transcript.exists() == (not owned)
     assert spindle._lookup_spool(sid) is None
+
+
+@pytest.mark.parametrize("direction", ["archive", "restore"])
+def test_expiry_retries_interrupted_copy_cleanup_before_retiring_inode_evidence(episode, monkeypatch, direction):
+    sid = "interrupted"
+    record = episode(sid)
+    record["created_at"] = "2000-01-01T00:00:00"
+    spindle._write_spool(sid, record)
+    transcript = spindle._get_transcript_path(sid)
+    assert transcript.is_file()
+    # Exercise the complete set of file names and the real nested mailbox.
+    for suffix in spindle._ARCHIVED_SPOOL_SUFFIXES:
+        path = store() / f"{sid}{suffix}"
+        if not path.exists():
+            path.write_text("{}")
+    age_spool(sid)
+    live_record = spindle._get_spool_path(sid)
+    if direction == "archive":
+
+        def stopped_after_record_unlink(*args):
+            raise SimulatedCrash
+
+        with monkeypatch.context() as stop:
+            stop.setattr(spindle, "_drop_live_tree", stopped_after_record_unlink)
+            with pytest.raises(SimulatedCrash):
+                spindle._archive_settled_spool(sid)
+    else:
+        archive(sid)
+        link = os.link
+
+        def stopped_before_record_link(source, target):
+            if target == live_record:
+                raise SimulatedCrash
+            link(source, target)
+
+        with monkeypatch.context() as stop:
+            stop.setattr(os, "link", stopped_before_record_link)
+            with spindle._spool_lock(sid), pytest.raises(SimulatedCrash):
+                spindle._restore_archived_spool(sid)
+
+    assert not live_record.exists()
+    archived = archived_dir(sid)
+    assert all(
+        (store() / name).samefile(archived / name) for name in tree_bytes(archived, sid) if name != live_record.name
+    )
+    # An unrelated replacement at a known name and an extra mailbox entry survive.
+    replaced = spindle._get_stderr_path(sid)
+    replaced.unlink()
+    replaced.write_text("different inode")
+    replaced_dir = spindle._get_prompt_path(sid)
+    replaced_dir.unlink()
+    replaced_dir.mkdir()
+    extra = store() / f"{sid}.control-mailbox" / "extra"
+    extra.write_text("different entry")
+    monkeypatch.setattr(spindle, "SPOOL_RETENTION_HOURS", 24)
+    cutoff = datetime.now() - timedelta(days=1)
+    with mailbox_guard(store(), sid):
+        spindle._prune_archived_spools(cutoff)
+        assert (archived / live_record.name).exists() and transcript.exists()
+
+    unlink = os.unlink
+
+    def stopped_partway(path, *args, **kwargs):
+        if path == spindle._get_exit_path(sid):
+            raise SimulatedCrash
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as stop:
+        stop.setattr(os, "unlink", stopped_partway)
+        with pytest.raises(SimulatedCrash):
+            spindle._prune_archived_spools(cutoff)
+    assert not spindle._get_output_path(sid).exists()
+    assert (archived / live_record.name).is_file() and transcript.exists()
+
+    rmdir = os.rmdir
+
+    def directory_io_error(path, *args, **kwargs):
+        if path == extra.parent:
+            raise OSError(errno.EIO, "mailbox directory I/O failure")
+        return rmdir(path, *args, **kwargs)
+
+    with monkeypatch.context() as stop:
+        stop.setattr(os, "rmdir", directory_io_error)
+        spindle._prune_archived_spools(cutoff)
+    assert (archived / live_record.name).is_file() and transcript.exists()
+
+    spindle._cleanup_old_spools()
+    assert not archived.exists() and not transcript.exists()
+    assert replaced_dir.is_dir()
+    assert tree_bytes(store(), sid) == {
+        replaced.name: b"different inode",
+        str(extra.relative_to(store())): b"different entry",
+    }
 
 
 def test_a_record_rewritten_after_a_stopped_move_wins_over_its_archived_copy():
@@ -718,6 +821,37 @@ def test_every_lookup_answers_an_archived_spool_like_a_kept_one(lookup, kind, ep
     age_spool("subject")  # a kept-path lookup may have created a guard file
     archive("subject")
     assert run("subject") == kept
+
+
+def test_spool_info_reports_requested_or_sibling_transcript_through_session_moves():
+    for sid in ("first", "resumed"):
+        legacy(sid, session_id="same", harness="codex")
+    legacy("other", session_id="unrelated", harness="codex")
+    first = spindle._get_transcript_path("first")
+    first.parent.mkdir(exist_ok=True)
+    spindle._get_transcript_path("other").write_text("wrong session")
+    spindle._get_transcript_path("orphan").write_text("no record")
+
+    def info(sid):
+        return json.loads(asyncio.run(tool("spool_info")(sid)))
+
+    for sid in ("first", "resumed"):
+        result = info(sid)
+        assert not result["_transcript_available"] and "_transcript_size" not in result
+    first.write_text("first π")
+    for move in (None, "first", "resumed"):
+        if move is not None:
+            archive(move)
+        for sid in ("first", "resumed"):
+            result = info(sid)
+            assert result["_transcript_available"] and result["_transcript_size"] == len("first π")
+    spindle._get_transcript_path("resumed").write_text("resumed transcript")
+    assert info("resumed")["_transcript_size"] == len("resumed transcript")
+    assert info("first")["_transcript_size"] == len("first π")
+    legacy("live", session_id="same", harness="codex")
+    spindle._get_transcript_path("live").write_text("live")
+    legacy("newest", session_id="same", harness="codex")
+    assert info("newest")["_transcript_size"] == len("live")
 
 
 def run_cli(monkeypatch, capsys, *argv):
@@ -1041,15 +1175,20 @@ def test_lookup_reads_again_when_the_record_vanished_and_came_back(monkeypatch):
     # _read_spool checks existence and then opens: a move between the two and a
     # restore before _lookup_spool's own check made a present spool "unknown".
     record = legacy("bouncing")
-    real = spindle._read_spool
-    calls = []
+    record_path = spindle._get_spool_path("bouncing")
+    real_open = open
+    opens = []
 
-    def missing_once(sid):
-        calls.append(sid)
-        return None if len(calls) == 1 else real(sid)
+    def missing_once(path, *args, **kwargs):
+        if path == record_path:
+            opens.append(path)
+            if len(opens) == 1:
+                raise FileNotFoundError(path)
+        return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(spindle, "_read_spool", missing_once)
-    assert spindle._unspool_sync("bouncing") == record["result"]
+    monkeypatch.setattr("builtins.open", missing_once)
+    assert spindle._lookup_spool("bouncing") == record
+    assert len(opens) == 2
 
 
 def test_a_record_the_checks_cannot_assess_stays_live_and_does_not_stop_the_pass():

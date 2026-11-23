@@ -11768,7 +11768,7 @@ class TestReviewTagTimeout:
             captured.update(reservation_metadata or {})
             return False, "captured"
 
-        monkeypatch.setattr(spindle, "_read_spool", lambda _spool_id: original)
+        spindle._write_spool("original", original)
         monkeypatch.setattr(spindle, "_try_reserve_slot_and_create", reserve)
         monkeypatch.setattr(spindle, "_detect_default_branch", lambda _path: "master")
         if harness == "codex":
