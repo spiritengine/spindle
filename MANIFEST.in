@@ -1,4 +1,2 @@
-# The sdist carries the release notes beside the README. Everything else in it
-# (the package, the top-level helper modules, the tests, LICENSE) is included
-# by setuptools' defaults.
+# The sdist carries the release notes beside the README.
 include CHANGELOG.md

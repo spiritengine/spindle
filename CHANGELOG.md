@@ -202,8 +202,10 @@ Linux is the supported platform.
   reservation runs took about 3.6 seconds and now take a few milliseconds once
   those records are archived, or about 0.8 seconds with a week of recent
   records still live. Every tool that takes a spool ID finds an archived spool
-  and answers as before; `shard_merge`, `shard_abandon` and `spindle repair`
-  move it back first. `spools()` lists the live store, and
+  and answers as before. `shard_merge` and `shard_abandon` can refuse a request
+  from the archived record. They restore the spool when they need to check
+  ownership or change it. `spindle repair --attest-dead` restores the spool
+  before evaluating its record. `spools()` lists the live store, and
   `spools(include_archived=True)` or `spindle spools --include-archived` adds
   the archive. `spool_search`, `spool_grep`, `spool_results`, `spool_stats` and
   `spool_export("all")` include archived spools; `spool_dashboard` stays a view
