@@ -1565,6 +1565,27 @@ def test_retention_refuses_while_shard_discovery_is_open(episode_store, tmp_path
     assert discoverable_duties_outstanding(spool_id, episode_store.read(spool_id)) is False
 
 
+def test_archive_waits_for_reserved_shard_discovery(episode_store, tmp_path, monkeypatch):
+    spool_id = "archive-open-discovery"
+    repo = _shard_source_repo(tmp_path)
+    _dead_launcher_reservation(episode_store, spool_id, repo)
+    monkeypatch.setattr(spindle, "SPOOL_ARCHIVE_AFTER_SECONDS", 0)
+    monkeypatch.setattr(spindle, "SUPERVISOR_SETTLE_MARGIN_NS", 0)
+    monkeypatch.setattr(spindle, "SHARD_DISCOVERY_SETTLE_SECONDS", 3600)
+    converge(spool_id)
+    assert obligation_progress_of(episode_store.read(spool_id)) == {"shard_discovery": "pending"}
+
+    assert spindle._archive_settled_spool(spool_id) == "owes owner duties"
+    assert episode_store.spool_path(spool_id).exists()
+
+    monkeypatch.setattr(spindle, "SHARD_DISCOVERY_SETTLE_SECONDS", 0)
+    converge(spool_id)
+    assert obligation_progress_of(episode_store.read(spool_id)) == {"shard_discovery": "complete"}
+    assert spindle._archive_settled_spool(spool_id) is None
+    assert spindle._spool_is_archived(spool_id)
+    assert not episode_store.spool_path(spool_id).exists()
+
+
 def test_live_launcher_late_attach_closes_shard_discovery_as_recorded(episode_store, tmp_path, monkeypatch):
     """The launcher's own late attach to a terminal record settles the question."""
     spool_id = "late-launcher-attach"

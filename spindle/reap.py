@@ -18,6 +18,7 @@ from typing import Any, Iterable, Optional
 from .reap_text import render_text
 
 REAP_SCHEMA = "spindle.reap/v1"
+SPOOL_ARCHIVE_DIRNAME = "archive"
 DEFAULT_CONTENT_CHARS = 20_000
 DEFAULT_RESPONSE_CHARS = 50_000
 TREE_PREVIEW_CHARS = 160
@@ -122,11 +123,48 @@ def _safe_store_file(store: Path, name: str) -> Optional[Path]:
     return path
 
 
-def _read_record(path: Path) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+def _archive_root(store: Path) -> Optional[Path]:
+    root = store / SPOOL_ARCHIVE_DIRNAME
     try:
-        data, _ = _read_observed_prefix(path)
-    except OSError as exc:
-        return None, f"could not read spool record: {exc}"
+        return root if not root.is_symlink() and root.is_dir() else None
+    except OSError:
+        return None
+
+
+def _record_path(store: Path, spool_id: str) -> Optional[Path]:
+    if not spool_id or spool_id.startswith(".") or "/" in spool_id or "\0" in spool_id:
+        return None
+    name = f"{spool_id}.json"
+    live = _safe_store_file(store, name)
+    if live is not None:
+        return live
+    archive = _archive_root(store)
+    try:
+        if archive is not None and not (archive / spool_id).is_symlink():
+            archived = _safe_store_file(store, f"{SPOOL_ARCHIVE_DIRNAME}/{spool_id}/{name}")
+            if archived is not None:
+                return archived
+    except OSError:
+        pass
+    # Restore publishes live before withdrawing archive. It can pass between
+    # the two checks above, so check the live name again before reporting a miss.
+    return _safe_store_file(store, name)
+
+
+def _read_record(store: Path, spool_id: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    for _ in range(2):
+        path = _record_path(store, spool_id)
+        if path is None:
+            return None, None
+        try:
+            data, _ = _read_observed_prefix(path)
+        except FileNotFoundError:
+            continue  # Archive/restore can remove this name before it is opened.
+        except OSError as exc:
+            return None, f"could not read spool record: {exc}"
+        break
+    else:
+        return None, None
     try:
         value = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -136,15 +174,30 @@ def _read_record(path: Path) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     return value, None
 
 
-def _record_paths(store: Path) -> dict[str, Path]:
-    paths: dict[str, Path] = {}
-    if not store.is_dir():
-        return paths
-    for path in store.glob("*.json"):
-        if path.name.startswith(".") or path.is_symlink() or not path.is_file():
-            continue
-        paths[path.stem] = path
-    return paths
+def _live_record_ids(store: Path) -> set[str]:
+    return {
+        path.stem
+        for path in store.glob("*.json")
+        if not path.name.startswith(".") and not path.is_symlink() and path.is_file()
+    }
+
+
+def _record_ids(store: Path) -> set[str]:
+    ids = _live_record_ids(store)
+    archive = _archive_root(store)
+    if archive is not None:
+        try:
+            for directory in archive.iterdir():
+                if directory.name.startswith(".") or directory.is_symlink() or not directory.is_dir():
+                    continue
+                if _safe_store_file(directory, f"{directory.name}.json") is not None:
+                    ids.add(directory.name)
+        except OSError:
+            pass
+    # A move publishes archive before removing live; a restore publishes live
+    # before removing archive. Observe both orders and deduplicate by handle.
+    ids.update(_live_record_ids(store))
+    return ids
 
 
 def _decode_array_prefix(text: str) -> tuple[list[_RawEvent], int, list[_Issue]]:
@@ -316,17 +369,28 @@ def _decode_capture(data: bytes, *, terminal: bool) -> _Capture:
     return _Capture(None, len(data), len(data) - ignored, ignored, capture_format, events, issues)
 
 
+def _capture_paths(store: Path, spool_id: str) -> Iterable[str]:
+    # Resolve the record location again if stdout disappears before open. Live
+    # records win over an older archive copy, including when live has no stdout.
+    for _ in range(2):
+        record_path = _record_path(store, spool_id)
+        if record_path is not None:
+            yield str(record_path.with_suffix(".stdout").relative_to(store))
+    yield f"transcripts/{spool_id}.txt"
+
+
 def _capture_for_run(store: Path, spool_id: str, record: Optional[dict[str, Any]]) -> _Capture:
     status = record.get("status") if record else None
     terminal = status in _TERMINAL_STATUSES
-    candidates = [f"{spool_id}.stdout", f"transcripts/{spool_id}.txt"]
     empty_capture: Optional[_Capture] = None
-    for relative in candidates:
+    for relative in _capture_paths(store, spool_id):
         path = _safe_store_file(store, relative)
         if path is None:
             continue
         try:
             data, observed = _read_observed_prefix(path)
+        except FileNotFoundError:
+            continue
         except OSError as exc:
             return _Capture(
                 relative,
@@ -661,8 +725,9 @@ def _link_calls_and_results(entries: list[_Entry]) -> None:
             call.result_addresses.append(entry.address)
 
 
-def _build_run(store: Path, spool_id: str, record_path: Path) -> _Run:
-    record, record_error = _read_record(record_path)
+def _build_run(
+    store: Path, spool_id: str, record: Optional[dict[str, Any]], record_error: Optional[str] = None
+) -> _Run:
     capture = _capture_for_run(store, spool_id, record)
     issues = list(capture.issues)
     if record_error:
@@ -890,21 +955,19 @@ def _error(handle: str, code: str, message: str) -> dict[str, Any]:
 def _resolve_runs(
     store: Path, handle: str, session: bool
 ) -> tuple[list[_Run], Optional[str], Optional[dict[str, Any]]]:
-    paths = _record_paths(store)
-    if not paths:
-        return [], None, _error(handle, "empty_store", f"no spool records exist in {store}")
+    record, error = _read_record(store, handle)
     if not session:
-        path = paths.get(handle)
-        if path is None:
-            return [], None, _error(handle, "unknown_spool", f"no saved spool record has handle {handle!r}")
-        return [_build_run(store, handle, path)], None, None
+        if record is not None or error is not None:
+            return [_build_run(store, handle, record, error)], None, None
+        if not _record_ids(store):
+            return [], None, _error(handle, "empty_store", f"no spool records exist in {store}")
+        return [], None, _error(handle, "unknown_spool", f"no saved spool record has handle {handle!r}")
 
-    session_id: Optional[str] = None
-    if handle in paths:
-        record, error = _read_record(paths[handle])
-        if error:
-            return [], None, _error(handle, "malformed_record", error)
-        session_id = record.get("session_id") if record else None
+    if error:
+        return [], None, _error(handle, "malformed_record", error)
+    session_id = handle
+    if record is not None:
+        session_id = record.get("session_id")
         if not session_id:
             return (
                 [],
@@ -918,13 +981,17 @@ def _resolve_runs(
     else:
         session_id = handle
 
-    matching: list[tuple[str, Path, dict[str, Any]]] = []
-    for spool_id, path in paths.items():
-        record, error = _read_record(path)
-        if error or not record:
-            continue
-        if record.get("session_id") == session_id:
-            matching.append((spool_id, path, record))
+    ids = _record_ids(store)
+    if not ids and record is None:
+        return [], None, _error(handle, "empty_store", f"no spool records exist in {store}")
+    matching: list[tuple[str, dict[str, Any]]] = []
+    if record is not None:
+        matching.append((handle, record))
+        ids.discard(handle)
+    for spool_id in ids:
+        sibling, _ = _read_record(store, spool_id)
+        if sibling and sibling.get("session_id") == session_id:
+            matching.append((spool_id, sibling))
     if not matching:
         return (
             [],
@@ -935,8 +1002,8 @@ def _resolve_runs(
                 f"no readable saved spool records have session_id={session_id!r}",
             ),
         )
-    matching.sort(key=lambda item: (str(item[2].get("created_at") or ""), item[0]))
-    return [_build_run(store, spool_id, path) for spool_id, path, _ in matching], session_id, None
+    matching.sort(key=lambda item: (str(item[1].get("created_at") or ""), item[0]))
+    return [_build_run(store, spool_id, sibling) for spool_id, sibling in matching], session_id, None
 
 
 def _normalize_values(value: Optional[str | Iterable[str]]) -> list[str]:

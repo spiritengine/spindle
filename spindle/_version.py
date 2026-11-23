@@ -11,4 +11,4 @@ this one string, so a CLI and a service built from different trees cannot
 silently agree.
 """
 
-__version__ = "1.2.0"
+__version__ = "2.0.0"
