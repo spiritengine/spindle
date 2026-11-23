@@ -950,6 +950,70 @@ def test_a_refused_shard_abandon_leaves_no_guard_file_behind(tmp_path):
     assert tree_bytes(archived_dir("subject"), "subject") == files
 
 
+@pytest.mark.parametrize("owned", [False, True], ids=["legacy", "owned"])
+@pytest.mark.parametrize("after_unlink", [False, True], ids=["before-unlink", "after-unlink"])
+def test_expiry_retries_guard_cleanup_after_archived_shard_abandon(episode, monkeypatch, tmp_path, owned, after_unlink):
+    sid = "subject"
+    record = episode(sid) if owned else legacy(sid)
+    record["created_at"] = "2000-01-01T00:00:00"
+    spindle._write_spool(sid, record)
+    age_spool(sid)
+    archive(sid)
+
+    guard = store() / f"{sid}.journal-guard"
+    assert not guard.exists()
+    answer = asyncio.run(tool("shard_abandon")(sid, caller_cwd=str(tmp_path)))
+    assert answer == f"Error: Spool {sid} has no shard"
+    assert guard.read_bytes() == b""
+    assert not spindle._get_spool_path(sid).exists()
+    archived_guard = archived_dir(sid) / guard.name
+    assert not archived_guard.exists() or not guard.samefile(archived_guard)
+
+    monkeypatch.setattr(spindle, "SPOOL_RETENTION_HOURS", 24)
+    unlink = os.unlink
+
+    def interrupted_unlink(path, *args, **kwargs):
+        if path == guard:
+            if after_unlink:
+                unlink(path)
+            raise SimulatedCrash
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(os, "unlink", interrupted_unlink)
+        with pytest.raises(SimulatedCrash):
+            spindle._cleanup_old_spools()
+    assert (archived_dir(sid) / f"{sid}.json").is_file()
+    assert guard.exists() == (not after_unlink)
+
+    spindle._cleanup_old_spools()
+    assert not archived_dir(sid).exists()
+    assert not guard.exists()
+
+
+@pytest.mark.parametrize("symlink", [False, True], ids=["nonempty", "symlink-to-empty"])
+def test_expiry_preserves_other_live_files_at_the_guard_path(monkeypatch, tmp_path, symlink):
+    sid = "subject"
+    legacy(sid)
+    archive(sid)
+    guard = store() / f"{sid}.journal-guard"
+    if symlink:
+        target = tmp_path / "empty"
+        target.touch()
+        guard.symlink_to(target)
+    else:
+        guard.write_bytes(b"keep")
+
+    spindle._archive_settled_spools()
+    monkeypatch.setattr(spindle, "SPOOL_RETENTION_HOURS", 24)
+    spindle._cleanup_old_spools()
+    assert not archived_dir(sid).exists()
+    if symlink:
+        assert guard.readlink() == target and target.is_file()
+    else:
+        assert guard.read_bytes() == b"keep"
+
+
 def test_spools_lists_live_records_unless_asked_for_archived_ones(monkeypatch, capsys):
     monkeypatch.setattr(spindle, "_run_store_maintenance", lambda **kwargs: None)
     legacy("old")

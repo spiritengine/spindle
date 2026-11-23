@@ -5128,27 +5128,29 @@ def _archive_settled_spool(spool_id: str) -> Optional[str]:
         return f"{_ARCHIVE_FAILED}: {exc}"
 
 
-def _finish_interrupted_archive(spool_id: str) -> None:
-    """Drop live files a stopped move or restore left beside an archived spool with no live record.
+def _drop_archived_spool_leftovers(spool_id: str) -> None:
+    """Clean the live paths of an archived spool with no live record, under its mailbox and record locks."""
+    _drop_live_copies(spool_id)
+    # A refused shard abandonment can create an empty guard after archival,
+    # so it has no matching archive inode.
+    guard = SPINDLE_DIR / f"{spool_id}.journal-guard"
+    try:
+        info = os.lstat(guard)
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(info.st_mode) and info.st_size == 0:
+        os.unlink(guard)
 
-    Also drops an empty mailbox guard file created for the archived spool by a
-    shard abandonment that stopped before restoring it: with no live record
-    there is no mailbox for it to guard, and this holds it while removing it.
-    """
+
+def _finish_interrupted_archive(spool_id: str) -> None:
+    """Drop live files a stopped move or restore left beside an archived spool with no live record."""
     with _mailbox_guard_if_present(spool_id) as guard_held:
         if not guard_held:
             return
         with _spool_lock(spool_id, blocking=False) as acquired:
             if not acquired or os.path.lexists(_get_spool_path(spool_id)) or not _spool_is_archived(spool_id):
                 return
-            _drop_live_copies(spool_id)
-            guard = SPINDLE_DIR / f"{spool_id}.journal-guard"
-            try:
-                info = os.lstat(guard)
-            except FileNotFoundError:
-                return
-            if stat.S_ISREG(info.st_mode) and info.st_size == 0:
-                os.unlink(guard)
+            _drop_archived_spool_leftovers(spool_id)
 
 
 def _clear_archive_work() -> None:
@@ -5287,7 +5289,7 @@ def _prune_archived_spools(cutoff: datetime) -> None:
                     owned = "owner_episode" in record or _read_owner_identity_file(identity_path) is not None
                     # Until retirement, a retry can still identify every matching
                     # live link from an interrupted archive or restore.
-                    _drop_live_copies(spool_id)
+                    _drop_archived_spool_leftovers(spool_id)
                     if owned:
                         _get_transcript_path(spool_id).unlink(missing_ok=True)
                     _retire_archived_copy(spool_id)
