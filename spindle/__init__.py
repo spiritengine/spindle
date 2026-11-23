@@ -110,6 +110,7 @@ else:
             warnings.showwarning = _real_showwarning
 
 from ._version import __version__  # noqa: E402
+from .archive_locations import SPOOL_ARCHIVE_DIRNAME, archive_location_guard  # noqa: E402
 from .namespace_owner import (  # noqa: E402
     OWNER_ARTIFACT_SUFFIXES,
     LegacyAuthority,
@@ -154,7 +155,7 @@ from .namespace_owner import (  # noqa: E402
 from .namespace_owner import (  # noqa: E402
     update_control_receipt as update_control_receipt,
 )
-from .reap import SPOOL_ARCHIVE_DIRNAME, reap_store, render_response  # noqa: E402
+from .reap import reap_store, render_response  # noqa: E402
 
 
 def _guard_mcp_final_replies(server: FastMCP) -> None:
@@ -1595,19 +1596,20 @@ def _read_archived_spool(spool_id: str) -> Optional[dict]:
 
 
 def _read_spool_capture_lines(spool_id: str, suffix: str) -> Optional[list]:
-    """A spool's capture as lines, from beside its record wherever that is; None when it has none.
-
-    The location is chosen before the file is opened, so a move or restore of
-    the spool in between can take the file away; a miss chooses again once
-    before it is believed. Other read errors propagate.
-    """
-    for _attempt in range(2):
-        try:
-            with open(_spool_artifact_path(spool_id, suffix), "r") as f:
-                return f.readlines()
-        except FileNotFoundError:
-            continue
-    return None
+    """Open beside the authoritative record; a restore may move it to live once."""
+    with archive_location_guard(SPINDLE_DIR) as present:
+        if not present:
+            return None
+        for _ in range(2):
+            try:
+                stream = open(_spool_artifact_path(spool_id, suffix), "r")
+            except FileNotFoundError:
+                continue
+            break
+        else:
+            return None
+    with stream:
+        return stream.readlines()
 
 
 def _archive_holds_spool_id(spool_id: str) -> bool:
@@ -1769,30 +1771,23 @@ def _lookup_spool(spool_id: str) -> Optional[dict]:
     and capacity code read the live store through _read_spool, so an archived
     record is invisible to them, exactly as it is to the full-store scans.
 
-    A live record wins, and a present but unreadable live record is not masked
-    by an archived copy. A move or restore keeps at least one copy published at
-    every instant, so a miss is read again before it is believed: a miss in
-    both places because the record moved between the two reads, and a live
-    record that would not read because _read_spool checks existence before it
-    opens, so a record unlinked by a move in between and linked back by a
-    restore before the check here looks present but unreadable once.
+    A live record wins, including an unreadable one. The normal live read
+    takes no archive lock. On a miss, pin the live location for the fallback:
+    an archived record can be restored but cannot move away from live again.
     """
-    present_but_unread = False
-    for _attempt in range(3):
+    path = _get_spool_path(spool_id)
+    spool = _read_spool(spool_id)
+    if spool is not None:
+        return _spool_record_or_none(path, spool)
+    with archive_location_guard(SPINDLE_DIR) as present:
+        if not present:
+            return None
+        if not path.exists():
+            archived = _read_archived_spool(spool_id)
+            if archived is not None:
+                return archived
         spool = _read_spool(spool_id)
-        if spool is not None:
-            # A live file that parses to something other than an object is not
-            # a record; it answers like one that does not parse, unmasked.
-            return _spool_record_or_none(_get_spool_path(spool_id), spool)
-        if _get_spool_path(spool_id).exists():
-            if present_but_unread:
-                return None  # two reads agree: it is there and does not parse
-            present_but_unread = True
-            continue
-        archived = _read_archived_spool(spool_id)
-        if archived is not None or _spool_is_archived(spool_id):
-            return archived
-    return None
+        return _spool_record_or_none(path, spool) if spool is not None else None
 
 
 def _get_lock_path(spool_id: str) -> Path:
@@ -1929,8 +1924,8 @@ def _worktree_lock(worktree_path: Optional[str], blocking: bool = True) -> Gener
             os.close(lock_fd)
 
 
-def _live_spool_entries(skip: frozenset = frozenset()) -> list[tuple[Path, dict]]:
-    """(path, record) for each spool record in the live store, except the names in *skip*.
+def _live_spool_entries() -> list[tuple[Path, dict]]:
+    """(path, record) for each spool record in the live store.
 
     A file that does not parse, or parses to something other than a JSON
     object, is not a record and is skipped (see _spool_record_or_none).
@@ -1940,7 +1935,7 @@ def _live_spool_entries(skip: frozenset = frozenset()) -> list[tuple[Path, dict]
 
     entries = []
     for path in SPINDLE_DIR.glob("*.json"):
-        if path.name.startswith(".") or path.name in skip:
+        if path.name.startswith("."):
             continue
         try:
             with open(path) as f:
@@ -1962,22 +1957,20 @@ def _list_spools(include_archived: bool = False) -> list[dict]:
     include_archived. A record present in both places during a move is listed
     once, from the live store.
     """
-    entries = _live_spool_entries()
-    spools = [record for _path, record in entries]
-    if include_archived:
-        listed = {spool.get("id") for spool in spools if isinstance(spool, dict)}
-        for spool in _iter_archived_spools():
-            if spool.get("id") not in listed:
-                listed.add(spool.get("id"))
-                spools.append(spool)
-        # A restore links the record into the live store before it retires the
-        # archived copy, so a spool restored between the two reads above is in
-        # neither. A second look at the live store, reading only new names,
-        # finds it. (A move commits the archived copy before unlinking the
-        # live record, so a moved spool is always in one of the two reads.)
-        for _path, spool in _live_spool_entries(skip=frozenset(path.name for path, _record in entries)):
-            if not isinstance(spool, dict) or spool.get("id") not in listed:
-                spools.append(spool)
+    if not include_archived:
+        return [record for _path, record in _live_spool_entries()]
+    with archive_location_guard(SPINDLE_DIR) as present:
+        if not present:
+            return []
+        # A restore missed by the archive scan must be live by the time it
+        # withdraws the archived record. Keep the live version on overlap.
+        archived = list(_iter_archived_spools())
+        spools = [record for _path, record in _live_spool_entries()]
+    listed = {spool.get("id") for spool in spools}
+    for spool in archived:
+        if spool.get("id") not in listed:
+            listed.add(spool.get("id"))
+            spools.append(spool)
     return spools
 
 
@@ -3841,8 +3834,12 @@ def _process_start_time(pid: int) -> Optional[str]:
 
 
 def _read_current_owner_identity(spool_id: str) -> Optional[ProcessIdentity]:
+    return _read_owner_identity_file(_get_owner_identity_path(spool_id))
+
+
+def _read_owner_identity_file(path: Path) -> Optional[ProcessIdentity]:
     try:
-        return ProcessIdentity.from_dict(_json_loads_with_nesting_cap(_get_owner_identity_path(spool_id).read_text()))
+        return ProcessIdentity.from_dict(_json_loads_with_nesting_cap(path.read_text()))
     except (FileNotFoundError, OSError, RecursionError, KeyError, TypeError, ValueError):
         return None
 
@@ -4658,6 +4655,7 @@ _ARCHIVE_SLOT_TAKEN = "the archive holds a different spool, or an unreadable cop
 # rather than the record being unsettled. A pass stops at the first one, so a
 # store that cannot hold hard links logs once per pass, not once per record.
 _ARCHIVE_FAILED = "archive failed"
+_ARCHIVE_LOCATION_BUSY = "archive location busy"
 
 
 def _archive_grace_cutoff_ns() -> int:
@@ -5041,8 +5039,11 @@ def _archive_settled_spool_locked(spool_id: str) -> Optional[str]:
             return refusal
         if os.path.lexists(path):
             names.append(path.name)
-    _commit_archive_copy(spool_id, names, stamp)
-    _drop_live_copies(spool_id)
+    with archive_location_guard(SPINDLE_DIR, moving=True) as acquired:
+        if not acquired:
+            return _ARCHIVE_LOCATION_BUSY
+        _commit_archive_copy(spool_id, names, stamp)
+        _drop_live_copies(spool_id)
     return None
 
 
@@ -5217,7 +5218,7 @@ def _archive_settled_spools(limit: Optional[int] = None, evaluations: Optional[i
         refusal = _archive_settled_spool(spool_id)
         if refusal is None:
             moved += 1
-        elif refusal.startswith(_ARCHIVE_FAILED):
+        elif refusal == _ARCHIVE_LOCATION_BUSY or refusal.startswith(_ARCHIVE_FAILED):
             break
     return moved
 
@@ -5247,8 +5248,8 @@ def _prune_archived_spools(cutoff: datetime) -> None:
 
     An archived record passed every preservation check when it moved and
     nothing writes it since, so the record-level rules and its age decide.
-    As in the live sweep, an episode record's transcript goes with it and a
-    legacy record's stays.
+    The live sweep retires the saved transcript for an episode or a valid
+    pre-episode owner. Read that identity while the archive still exists.
     """
     try:
         entries = list(os.scandir(_spool_archive_root()))
@@ -5269,8 +5270,10 @@ def _prune_archived_spools(cutoff: datetime) -> None:
                 record = _read_archived_spool(spool_id)
                 if not _archived_spool_prunable(spool_id, record, cutoff):
                     continue
+                identity_path = Path(entry.path) / _get_owner_identity_path(spool_id).name
+                owned = "owner_episode" in record or _read_owner_identity_file(identity_path) is not None
                 _retire_archived_copy(spool_id)
-                if "owner_episode" in record:
+                if owned:
                     _get_transcript_path(spool_id).unlink(missing_ok=True)
                 _get_lock_path(spool_id).unlink(missing_ok=True)
         except Exception as exc:
@@ -6040,6 +6043,8 @@ def _supervisor_archive_settled(settled: dict, refused: dict, limit: Optional[in
             refused.pop(name, None)
             moved += 1
             continue
+        if refusal == _ARCHIVE_LOCATION_BUSY:
+            break  # Temporary store-wide contention, independent of the record stamp.
         refused[name] = stamp
         if refusal.startswith(_ARCHIVE_FAILED):
             break
@@ -7143,7 +7148,7 @@ def _spools_sync(include_discovery: bool = False, include_archived: bool = False
 
     include_discovery adds tags, working_dir and harness for the MCP tool, where
     an agent waiting on a blocking spin finds its spool by tag. The CLI keeps
-    its original fields so script callers see unchanged output.
+    its original row fields.
     include_archived adds archived spools, which reads the whole archive.
     """
     _run_store_maintenance()
@@ -7377,9 +7382,9 @@ def _spin_wait_sync(
 @mcp.tool()
 async def spools(include_archived: bool = False) -> str:
     """
-    List spools in the live store: everything running or recent.
+    List live spools, including older records with preserved shards or outstanding duties.
 
-    Spools that finished and stayed untouched for a week are archived. Every
+    Settled spools that stay untouched for a week are archived. Every
     tool that takes a spool ID still finds them; pass include_archived=True to
     list them here too.
 
@@ -8861,8 +8866,8 @@ async def spool_dashboard() -> str:
     """
     Single-view dashboard of spool status for QMs.
 
-    Reads the live store: running and recent spools. Archived spools (finished
-    and untouched for a week) are not counted; spool_stats() counts them.
+    Reads the live store, including older spools that still need attention.
+    spool_stats() also counts archived spools.
 
     Shows:
     - Summary counts: running, complete (last hour), errors
@@ -14866,7 +14871,7 @@ def main():
     )
 
     # spools command - list all
-    spools_parser = subparsers.add_parser("spools", help="List spools in the live store (running and recent)")
+    spools_parser = subparsers.add_parser("spools", help="List spools in the live store")
     spools_parser.add_argument("--human", action="store_true", help="Human-readable output instead of JSON")
     spools_parser.add_argument(
         "--include-archived", action="store_true", help="Also list archived spools (finished and untouched for a week)"

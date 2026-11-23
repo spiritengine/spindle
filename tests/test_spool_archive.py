@@ -25,9 +25,10 @@ from pathlib import Path
 import pytest
 
 import spindle
+import spindle.archive_locations as locations
 import spindle.owner_episode_convergence as convergence
 import spindle.reap as reap
-from spindle.namespace_owner import mailbox_guard
+from spindle.namespace_owner import ProcessIdentity, acquire_ownership_lock, capture_pid_namespace, mailbox_guard
 from tests.owner_convergence_fixtures import ORIGINS, build_scenario, converge_to_fixed_point
 
 BY_EVIDENCE = {row.evidence: row for row in ORIGINS}
@@ -197,59 +198,126 @@ def test_reap_reads_archived_stdout_and_transcripts_alongside_live_runs(monkeypa
     assert not spindle._get_spool_path("second").exists()
 
 
-@pytest.mark.parametrize("restoring", [False, True], ids=["archive", "restore"])
 @pytest.mark.parametrize("suffix", [".json", ".stdout"])
-def test_reap_follows_a_record_or_stdout_that_moves_before_open(monkeypatch, restoring, suffix):
+def test_reap_follows_restore_before_open_even_if_maintenance_attempts_rearchive(monkeypatch, suffix):
     sid = "moving"
     legacy(sid, harness="codex")
     _write_reap_message(sid, "capture survives the move")
     age_spool(sid)
-    origin = store()
-    if restoring:
-        archive(sid)
-        origin = archived_dir(sid)
-    read = reap._read_observed_prefix
-    moved = False
+    archive(sid)
+    open_file = reap._open_store_file
+    restored = []
 
-    def move_before_open(path):
-        nonlocal moved
-        if not moved and path == origin / f"{sid}{suffix}":
-            if restoring:
-                with spindle._spool_lock(sid) as acquired:
-                    assert acquired
-                    assert spindle._restore_archived_spool(sid)
-            else:
-                archive(sid)
-            moved = True
-        return read(path)
+    def restore_before_open(root, relative):
+        if relative == Path("archive", sid, sid + suffix):
+            restored.append(relative)
+            _restore_by_repair(sid)
+            assert spindle._archive_settled_spools() == 0
+        return open_file(root, relative)
 
-    monkeypatch.setattr(reap, "_read_observed_prefix", move_before_open)
+    monkeypatch.setattr(reap, "_open_store_file", restore_before_open)
     result = reap.reap_store(store(), f"{sid}/messages/-1")
-    assert moved
-    assert result["ok"]
-    assert result["entries"][0]["content"] == "capture survives the move"
+    assert len(restored) == 1
+    assert result["ok"] and result["entries"][0]["content"] == "capture survives the move"
+    archive(sid)
 
 
-def test_reap_session_picks_up_restore_after_first_live_scan(monkeypatch):
-    sid = "restoring"
-    legacy(sid, harness="codex", session_id="session-during-restore")
-    _write_reap_message(sid, "restored")
+def _restore_by_repair(sid):
+    answer = spindle._repair_abandoned_custody(sid, attest_dead=True, source="cli")
+    assert "already terminal" in answer
+    assert spindle._get_spool_path(sid).is_file()
+    assert not archived_dir(sid).exists()
+
+
+@pytest.mark.parametrize("suffix", [".json", ".stdout"])
+def test_reap_reads_its_open_fd_through_two_complete_moves(monkeypatch, suffix):
+    sid = "bouncing"
+    legacy(sid, harness="codex")
+    _write_reap_message(sid, "original bytes")
     age_spool(sid)
     archive(sid)
-    live_ids = reap._live_record_ids
+    read = reap._read_observed_prefix
+    opened = []
 
-    def restore_after_scan(root):
-        ids = live_ids(root)
-        if sid not in ids:
-            with spindle._spool_lock(sid) as acquired:
-                assert acquired
-                assert spindle._restore_archived_spool(sid)
-        return ids
+    def move_before_read(stream):
+        if Path(stream.name) == archived_dir(sid) / (sid + suffix):
+            opened.append(stream.name)
+            _restore_by_repair(sid)
+            archive(sid)
+        return read(stream)
 
-    monkeypatch.setattr(reap, "_live_record_ids", restore_after_scan)
-    result = reap.reap_store(store(), "session-during-restore", session=True)
-    assert result["ok"], result
-    assert [run["spool_id"] for run in result["runs"]] == [sid]
+    monkeypatch.setattr(reap, "_read_observed_prefix", move_before_read)
+    result = reap.reap_store(store(), f"{sid}/messages/-1")
+    assert len(opened) == 1
+    assert result["ok"] and result["entries"][0]["content"] == "original bytes"
+
+
+@pytest.mark.parametrize("reader", ["session", "list", "search"])
+def test_history_includes_run_restored_during_archive_scan_and_eligible_to_move_again(monkeypatch, reader):
+    sid = "restoring"
+    for handle in (sid, "sibling"):
+        legacy(handle, days=0, harness="codex", session_id="shared")
+        _write_reap_message(handle, handle)
+    age_spool(sid)
+    archive(sid)
+    missed = []
+
+    def restore_and_miss():
+        _restore_by_repair(sid)
+        assert not archived_dir(sid).exists()  # the archive scan misses it
+        missed.append(sid)
+        assert spindle._archive_settled_spools() == 0  # eligible, but a history read holds the live location
+
+    if reader == "session":
+        safe_file = reap._safe_store_file
+
+        def file_during_scan(directory, name):
+            if directory == archived_dir(sid):
+                restore_and_miss()
+            return safe_file(directory, name)
+
+        monkeypatch.setattr(reap, "_safe_store_file", file_during_scan)
+        result = reap.reap_store(store(), "shared", session=True, filters="message")
+        assert result["ok"]
+        found = [entry["content"] for entry in result["entries"]]
+    else:
+        read = spindle._read_archived_spool
+
+        def record_during_scan(handle):
+            if handle == sid and not missed:
+                restore_and_miss()
+            return read(handle)
+
+        monkeypatch.setattr(spindle, "_read_archived_spool", record_during_scan)
+        if reader == "list":
+            records = spindle._list_spools(include_archived=True)
+        else:
+            records = json.loads(asyncio.run(tool("spool_search")("result of")))
+        found = [record["id"] for record in records]
+
+    assert missed == [sid]
+    assert sorted(found) == [sid, "sibling"]
+    archive(sid)
+
+
+def test_history_contention_times_out_explicitly_and_maintenance_can_retry(monkeypatch):
+    legacy("subject")
+    settled = {}
+    refused = {}
+    spindle._supervisor_pass(settled)
+    with locations.archive_location_guard(store()):
+        assert spindle._supervisor_archive_settled(settled, refused) == 0
+        assert refused == {}
+    assert spindle._supervisor_archive_settled(settled, refused) == 1
+
+    with locations.archive_location_guard(store(), moving=True) as acquired:
+        assert acquired
+        monkeypatch.setattr(locations, "_READ_WAIT_SECONDS", 0)
+        with pytest.raises(locations.ArchiveReadBusy):
+            spindle._list_spools(include_archived=True)
+        response = reap.reap_store(store(), "subject", session=True)
+        assert response["ok"] is False
+        assert response["error"]["code"] == "archive_busy"
 
 
 def test_reap_prefers_live_record_and_never_uses_stale_archived_stdout(monkeypatch):
@@ -984,22 +1052,6 @@ def test_lookup_reads_again_when_the_record_vanished_and_came_back(monkeypatch):
     assert spindle._unspool_sync("bouncing") == record["result"]
 
 
-def test_listing_with_the_archive_keeps_a_spool_restored_between_its_reads(monkeypatch):
-    legacy("returning")
-    archive("returning")
-    real = spindle._iter_archived_spools
-
-    def restore_first():
-        # The live store was read before this; the restore links the record
-        # back and retires the archived copy before the archive is read.
-        with spindle._spool_lock("returning"):
-            assert spindle._restore_archived_spool("returning")
-        return real()
-
-    monkeypatch.setattr(spindle, "_iter_archived_spools", restore_first)
-    assert [spool["id"] for spool in spindle._list_spools(include_archived=True)] == ["returning"]
-
-
 def test_a_record_the_checks_cannot_assess_stays_live_and_does_not_stop_the_pass():
     legacy("malformed", owner_convergence={"format": "x", "obligations": {"natural_transcript": "not a mapping"}})
     legacy("fine")
@@ -1407,6 +1459,48 @@ def test_import_time_maintenance_archives_old_records_in_a_fresh_process(tmp_pat
 # --- retention --------------------------------------------------------------
 
 
+@pytest.mark.parametrize("archived", [False, True], ids=["live", "archived"])
+def test_retention_removes_saved_transcript_of_released_pre_episode_owner(monkeypatch, archived):
+    sid = "legacy-owner"
+    record = legacy(sid, days=0)
+    lock = acquire_ownership_lock(spindle._get_owner_lock_path(sid))
+    try:
+        with subprocess.Popen(["sleep", "30"]) as owner:
+            try:
+                identity = ProcessIdentity(
+                    pid=owner.pid,
+                    birth_token=spindle._process_start_time(owner.pid),
+                    namespace=capture_pid_namespace(),
+                    owner_generation=1,
+                    child_pgid=None,
+                    lock_device=lock.device,
+                    lock_inode=lock.inode,
+                    lock_created=True,
+                )
+            finally:
+                owner.terminate()
+    finally:
+        lock.close()
+    spindle._get_owner_identity_path(sid).write_text(json.dumps(identity.to_dict()))
+    spindle._get_owner_exit_path(sid).write_text(
+        json.dumps({"owner_generation": 1, "provider_reaped": True, "cleanup_outcome": "cleaned"})
+    )
+    assert "owner_episode" not in record
+    assert spindle._read_current_owner_identity(sid) == identity
+    assert spindle._reconcile_spool_ownership(record).state == "terminalizable"
+    transcript = spindle._get_transcript_path(sid)
+    transcript.parent.mkdir(exist_ok=True)
+    transcript.write_bytes(spindle._get_output_path(sid).read_bytes())
+    if archived:
+        age_spool(sid)
+        archive(sid)
+        assert transcript.is_file()
+    monkeypatch.setattr(spindle, "SPOOL_RETENTION_HOURS", 24)
+    spindle._cleanup_old_spools()
+    assert spindle._lookup_spool(sid) is None
+    assert not transcript.exists()
+
+
 def test_a_retention_limit_applies_to_archived_records(episode, monkeypatch):
     legacy("ancient", created_at=(datetime.now() - timedelta(days=60)).isoformat())
     legacy("younger", created_at=(datetime.now() - timedelta(days=9)).isoformat())
@@ -1415,13 +1509,19 @@ def test_a_retention_limit_applies_to_archived_records(episode, monkeypatch):
     record["created_at"] = (datetime.now() - timedelta(days=60)).isoformat()
     spindle._write_spool("ancient-episode", record)
     age_spool("ancient-episode")
+    transcripts = {sid: spindle._get_transcript_path(sid) for sid in ("ancient", "ancient-episode", "orphan")}
+    for sid, transcript in transcripts.items():
+        transcript.parent.mkdir(exist_ok=True)
+        transcript.write_text(f"saved transcript for {sid}")
     for sid in ("ancient", "younger", "ancient-episode"):
         archive(sid)
     monkeypatch.setattr(spindle, "SPOOL_RETENTION_HOURS", 24 * 30)
     spindle._cleanup_old_spools()
     assert spindle._lookup_spool("ancient") is None
     assert spindle._lookup_spool("ancient-episode") is None
-    assert not spindle._get_transcript_path("ancient-episode").exists()
+    assert not transcripts["ancient-episode"].exists()
+    for sid in ("ancient", "orphan"):
+        assert transcripts[sid].read_text() == f"saved transcript for {sid}"
     assert spindle._lookup_spool("younger")["id"] == "younger"
 
 

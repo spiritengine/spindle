@@ -13,12 +13,12 @@ import re
 import shlex
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, BinaryIO, Iterable, Optional
 
+from .archive_locations import SPOOL_ARCHIVE_DIRNAME, ArchiveReadBusy, archive_location_guard
 from .reap_text import render_text
 
 REAP_SCHEMA = "spindle.reap/v1"
-SPOOL_ARCHIVE_DIRNAME = "archive"
 DEFAULT_CONTENT_CHARS = 20_000
 DEFAULT_RESPONSE_CHARS = 50_000
 TREE_PREVIEW_CHARS = 160
@@ -98,20 +98,20 @@ class _Run:
         return [*self.entries, *self.raw_entries]
 
 
-def _read_observed_prefix(path: Path) -> tuple[bytes, int]:
-    """Read at most the size observed after opening ``path``.
+def _read_observed_prefix(stream: BinaryIO) -> tuple[bytes, int]:
+    """Read at most the size observed on the open file.
 
     Appends after fstat are deliberately excluded from this view.  A concurrent
     truncate can produce fewer bytes, which is still a consistent prefix of
     what this reader actually observed and never gets padded or guessed.
     """
-    with path.open("rb") as stream:
+    with stream:
         observed_size = os.fstat(stream.fileno()).st_size
         data = stream.read(observed_size)
     return data, len(data)
 
 
-def _safe_store_file(store: Path, name: str) -> Optional[Path]:
+def _safe_store_file(store: Path, name: str | Path) -> Optional[Path]:
     path = store / name
     try:
         if path.is_symlink() or not path.is_file():
@@ -123,48 +123,57 @@ def _safe_store_file(store: Path, name: str) -> Optional[Path]:
     return path
 
 
-def _archive_root(store: Path) -> Optional[Path]:
-    root = store / SPOOL_ARCHIVE_DIRNAME
+def _is_store_directory(path: Path) -> bool:
     try:
-        return root if not root.is_symlink() and root.is_dir() else None
+        return not path.is_symlink() and path.is_dir()
     except OSError:
-        return None
+        return False
 
 
-def _record_path(store: Path, spool_id: str) -> Optional[Path]:
+def _open_store_file(store: Path, relative: Path) -> Optional[BinaryIO]:
+    path = _safe_store_file(store, relative)
+    if path is not None:
+        try:
+            return path.open("rb")
+        except FileNotFoundError:
+            pass
+    return None
+
+
+def _open_record_file(store: Path, spool_id: str, suffix: str) -> Optional[BinaryIO]:
+    """Open beside the authoritative record. An open fd survives any later move."""
     if not spool_id or spool_id.startswith(".") or "/" in spool_id or "\0" in spool_id:
         return None
-    name = f"{spool_id}.json"
-    live = _safe_store_file(store, name)
-    if live is not None:
-        return live
-    archive = _archive_root(store)
-    try:
-        if archive is not None and not (archive / spool_id).is_symlink():
-            archived = _safe_store_file(store, f"{SPOOL_ARCHIVE_DIRNAME}/{spool_id}/{name}")
-            if archived is not None:
-                return archived
-    except OSError:
-        pass
-    # Restore publishes live before withdrawing archive. It can pass between
-    # the two checks above, so check the live name again before reporting a miss.
-    return _safe_store_file(store, name)
+    record = Path(f"{spool_id}.json")
+    name = record.with_suffix(suffix)
+    with archive_location_guard(store) as present:
+        if not present:
+            return None
+        if _safe_store_file(store, record) is None:
+            directory = Path(SPOOL_ARCHIVE_DIRNAME) / spool_id
+            if (
+                _is_store_directory(store / directory.parent)
+                and _is_store_directory(store / directory)
+                and _safe_store_file(store, directory / record) is not None
+            ):
+                stream = _open_store_file(store, directory / name)
+                if stream is not None:
+                    return stream
+            # A restore can withdraw the archived file before open. The live
+            # record is linked last and cannot be rearchived under this guard.
+            if _safe_store_file(store, record) is None:
+                return None
+        return _open_store_file(store, name)
 
 
 def _read_record(store: Path, spool_id: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-    for _ in range(2):
-        path = _record_path(store, spool_id)
-        if path is None:
+    try:
+        stream = _open_record_file(store, spool_id, ".json")
+        if stream is None:
             return None, None
-        try:
-            data, _ = _read_observed_prefix(path)
-        except FileNotFoundError:
-            continue  # Archive/restore can remove this name before it is opened.
-        except OSError as exc:
-            return None, f"could not read spool record: {exc}"
-        break
-    else:
-        return None, None
+        data, _ = _read_observed_prefix(stream)
+    except OSError as exc:
+        return None, f"could not read spool record: {exc}"
     try:
         value = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -183,21 +192,19 @@ def _live_record_ids(store: Path) -> set[str]:
 
 
 def _record_ids(store: Path) -> set[str]:
-    ids = _live_record_ids(store)
-    archive = _archive_root(store)
-    if archive is not None:
-        try:
+    with archive_location_guard(store) as present:
+        if not present:
+            return set()
+        ids = set()
+        archive = store / SPOOL_ARCHIVE_DIRNAME
+        if _is_store_directory(archive):
             for directory in archive.iterdir():
-                if directory.name.startswith(".") or directory.is_symlink() or not directory.is_dir():
+                if directory.name.startswith(".") or not _is_store_directory(directory):
                     continue
                 if _safe_store_file(directory, f"{directory.name}.json") is not None:
                     ids.add(directory.name)
-        except OSError:
-            pass
-    # A move publishes archive before removing live; a restore publishes live
-    # before removing archive. Observe both orders and deduplicate by handle.
-    ids.update(_live_record_ids(store))
-    return ids
+        ids.update(_live_record_ids(store))
+        return ids
 
 
 def _decode_array_prefix(text: str) -> tuple[list[_RawEvent], int, list[_Issue]]:
@@ -369,29 +376,23 @@ def _decode_capture(data: bytes, *, terminal: bool) -> _Capture:
     return _Capture(None, len(data), len(data) - ignored, ignored, capture_format, events, issues)
 
 
-def _capture_paths(store: Path, spool_id: str) -> Iterable[str]:
-    # Resolve the record location again if stdout disappears before open. Live
-    # records win over an older archive copy, including when live has no stdout.
-    for _ in range(2):
-        record_path = _record_path(store, spool_id)
-        if record_path is not None:
-            yield str(record_path.with_suffix(".stdout").relative_to(store))
-    yield f"transcripts/{spool_id}.txt"
-
-
 def _capture_for_run(store: Path, spool_id: str, record: Optional[dict[str, Any]]) -> _Capture:
     status = record.get("status") if record else None
     terminal = status in _TERMINAL_STATUSES
     empty_capture: Optional[_Capture] = None
-    for relative in _capture_paths(store, spool_id):
-        path = _safe_store_file(store, relative)
-        if path is None:
-            continue
+    for stdout in (True, False):
+        relative = f"{spool_id}.stdout" if stdout else f"transcripts/{spool_id}.txt"
         try:
-            data, observed = _read_observed_prefix(path)
-        except FileNotFoundError:
-            continue
+            stream = (
+                _open_record_file(store, spool_id, ".stdout") if stdout else _open_store_file(store, Path(relative))
+            )
+            if stream is None:
+                continue
+            relative = str(Path(stream.name).relative_to(store))
+            data, observed = _read_observed_prefix(stream)
         except OSError as exc:
+            if exc.filename is not None and Path(exc.filename).is_relative_to(store):
+                relative = str(Path(exc.filename).relative_to(store))
             return _Capture(
                 relative,
                 0,
@@ -955,6 +956,13 @@ def _error(handle: str, code: str, message: str) -> dict[str, Any]:
 def _resolve_runs(
     store: Path, handle: str, session: bool
 ) -> tuple[list[_Run], Optional[str], Optional[dict[str, Any]]]:
+    try:
+        return _read_runs(store, handle, session)
+    except ArchiveReadBusy as exc:
+        return [], None, _error(handle, "archive_busy", str(exc))
+
+
+def _read_runs(store: Path, handle: str, session: bool) -> tuple[list[_Run], Optional[str], Optional[dict[str, Any]]]:
     record, error = _read_record(store, handle)
     if not session:
         if record is not None or error is not None:
@@ -978,8 +986,6 @@ def _resolve_runs(
                     f"spool {handle!r} has no session_id; its explicit session view cannot be formed",
                 ),
             )
-    else:
-        session_id = handle
 
     ids = _record_ids(store)
     if not ids and record is None:

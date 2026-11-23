@@ -368,7 +368,7 @@ spin_drop(spool_id)
 ### List spools
 
 ```
-spools()                       # running and recent
+spools()                       # live spools, including older ones with preserved shards or outstanding duties
 spools(include_archived=True)  # also spools archived after a week untouched
 ```
 
@@ -400,7 +400,8 @@ Tune the thresholds with `SPINDLE_UNSPOOL_MAX_CHARS` (default 50000),
 
 `spool_reap` and `spindle reap` read the saved spool record and stdout/transcript
 capture without requesting provider history. Lookups by spool ID and session
-views include archived runs. The reader creates no persistent
+views include archived runs. If reap times out waiting for an archive move,
+it reports `archive_busy` so the read can be retried. The reader creates no persistent
 index and does not launch, resume, or finalize work. Starting the CLI retains
 its existing store cleanup and recovery behavior; the MCP reader itself does
 not request maintenance.
@@ -799,7 +800,7 @@ for `spin`.
 
 | Tool | Purpose |
 |------|---------|
-| `spools(include_archived?)` | List running and recent spools; `include_archived=True` adds archived ones |
+| `spools(include_archived?)` | List live spools, including older ones with preserved shards or outstanding duties. `include_archived=True` adds archived ones |
 | `spin_wait(spool_ids?, mode?, timeout?, time?)` | Block until spools complete, or wait for duration |
 | `spin_sleep(duration)` | Sleep for a duration (90m, 2h, 30s, HH:MM) |
 | `spin_drop(spool_id)` | Cancel by killing process |
@@ -988,8 +989,9 @@ filesystem semantics above.
 5. Records persist as JSON files, so results stay readable across server
    restarts until cleanup removes them (see Limits). A spool that finished,
    owes nothing and has not changed for a week moves with its output into
-   `~/.spindle/spools/archive/<id>/`, so the checks that run on every launch
-   and CLI command read only recent records. Every tool that takes a spool ID
+   `~/.spindle/spools/archive/<id>/`. Capacity and recovery checks scan the
+   live store. With a retention limit set, cleanup also scans archived records
+   for expiry. Every tool that takes a spool ID
    still finds an archived spool; `spools()` lists it only with
    `include_archived=True`
 

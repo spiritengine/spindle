@@ -46,7 +46,9 @@ Linux is the supported platform.
 - The built-in `kimi` harness requires Kimi Code CLI 2.x and a Kimi Code
   subscription login. Install it, then run `kimi login`. Saved Kimi 1.x spools
   remain readable; start a fresh spin in 2.x to continue work from a 1.x
-  session. See [Kimi Code 2.x](docs/KIMI_CODE_2.md).
+  session. The 1.x pins `k2.5`, `k2.6`, `k2.7` and `k2.7-code`, and full
+  `moonshot-ai/*` IDs, are refused before launch. Choose a Kimi Code
+  subscription model explicitly. See [Kimi Code 2.x](docs/KIMI_CODE_2.md).
 - If you ran the 1.2.0 wheel from PyPI: it was built on 2026-07-24 from an
   untagged tree. Two entries listed under 1.2.0 below first shipped in this
   release: the `opus-5` alias and Kimi's bwrap containment. A third, the
@@ -90,20 +92,22 @@ Linux is the supported platform.
   `spindle wait` CLI keeps complete output.
 - MCP `spools()` adds `tags`, `working_dir` and `harness` to each record, so a
   blocking spin can be found while it is pending by the unique tag its caller
-  chose. The `spindle spools` CLI output is unchanged.
+  chose. The `spindle spools` CLI keeps its row fields and lists live spools
+  by default. Use `--include-archived` to include the archive.
 - Finished spool records are kept until removed. 1.2.0 deleted finished
   records, with their captures, 24 hours after creation, so a fix-and-review
   cycle that stayed open for a few days lost the session it meant to `respin`.
   `SPINDLE_SPOOL_RETENTION_HOURS` sets an optional limit in hours; a value
   that is not a positive number logs a warning and keeps everything. Spools
   still running, holding a preserved shard or owing cleanup are kept whatever
-  the limit. With a limit set, an episode record's transcript goes with it;
-  other transcripts are not covered (see Known issues).
-- A missing spool's error keeps its old text as a prefix and says why, for
-  every tool that takes an ID: `Error: Unknown spool_id 'x': no record exists;
-  ...` names the retention limit when one is set, or says none is set and that
+  the limit. Expiring an owner episode or a pre-episode record with a valid
+  owner identity removes its saved transcript. Unowned legacy and orphan
+  transcripts stay in the store (see Known issues).
+- Tools that report a missing spool with `Unknown spool_id` keep that prefix.
+  `Error: Unknown spool_id 'x': no record exists; ...` names the retention limit when one is set, or says none is set and that
   older versions deleted records after 24 hours. `respin` does the same for
-  `No spool found for handle`.
+  `No spool found for handle`. Reap reports its own structured diagnostics,
+  including `empty_store` and `unknown_spool`.
 - Codex containment. Every restrictive tier (`readonly`, `manual`, `careful`,
   the research tiers, `careful+shard`, and `shard` through MCP) pins
   `-c approval_policy=never`, so a command the sandbox denies stays denied even
@@ -232,8 +236,8 @@ Linux is the supported platform.
   `opus-5`, which first ships in 2.0. The CLI owns rolling aliases and
   Spindle still defaults to `sonnet`.
 - Codex adds `reserve`, `6` / `6-astra`, `6-sol`, `6-luna`,
-  `6.2` / `6.2-astra`, `6.2-sol`, `6.1-sol` and `6.1-terra`.
-  `astra` moves to 6.2 Astra, `luna` to 6 Luna, and `terra` to 6.1 Terra
+  `astra` / `6.2` / `6.2-astra` (6.2 Astra), `6.2-sol`, `6.1-sol` and
+  `6.1-terra`. `luna` moves to 6 Luna and `terra` to 6.1 Terra
   (Codex 0.159.0 or later). `sol`, `codex`, and the default select 6.2 Sol.
   Confirmed retired pins `5.1-codex-max`, `5.1-codex-mini`, `codex-mini` and
   `4.1-nano` were removed. The `5.5` and `5.5-pro` pins remain available.
@@ -358,10 +362,11 @@ Linux is the supported platform.
 - A Claude spool whose tool calls were refused by its permission tier is
   recorded `complete`, even when its final turn asks for approval; the
   refusals are not surfaced.
-- Transcripts in `spools/transcripts/` are kept indefinitely unless a retention
-  limit removes an episode record's transcript with it, and the store's
-  `supervisor.log` is never rotated; on a busy machine they hold most of the
-  store's disk. A record whose `created_at` carries a timezone is never
+- Unowned legacy and orphan transcripts in `spools/transcripts/` are kept
+  indefinitely. Retention removes a saved transcript when it expires an owner
+  episode or a pre-episode record with a valid owner identity. The store's
+  `supervisor.log` is never rotated. These files can account for most of a
+  busy store's disk use. A record whose `created_at` carries a timezone is never
   deleted by a retention limit.
 - An output capture that ends partway through a multi-byte character, which
   a reader can see while the provider is mid-write, or non-UTF-8 bytes in
