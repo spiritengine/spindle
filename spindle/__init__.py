@@ -6639,12 +6639,18 @@ async def spin(
         working_dir: Required directory for the agent (server cwd is not your project)
         allowed_tools: Override permission profile with explicit tool list
         tags: Comma-separated tags for organizing spools (e.g. "batch-1,triage")
-        model: Model to use - for Claude: "haiku", "sonnet", "opus", "fable" (the CLI's rolling latest of each tier;
-               provider-dependent) or pinned aliases like "fable-5.2", "opus-5.5", "sonnet-5.5", "haiku-5.5";
-               for Codex: "astra" (gpt-6.2-astra), "sol" (gpt-6.2-sol, default), "terra" (gpt-6.1-terra), "luna" (gpt-6-luna), "reserve", or a full model name;
-               for Gemini: "carbon", "neon", "hydrogen", "argon", "pro" (3.1 Pro Preview, default), "flash"/"video" (3.8 Flash), or full model names;
-               native video input uses @clip.mp4 in the prompt with the clip in working_dir;
-               for Kimi Code 2.x: "k3.1"/"k3.1-pro"/"latest"/"thinking" (K3.1 Pro; default), "code" (K2.8 Preview), "k3", "k3-256k", "highspeed"/"k3.1-pro-highspeed", "k2.7-code-highspeed", or the six full kimi-code/ catalog IDs. k2.6/k2.7-code are unavailable and fail at launch.
+        model: Claude uses the CLI's rolling "haiku", "sonnet" (default), "opus" and "fable" aliases.
+               Provider defaults can differ. Pins include "fable-5.2", "opus-5.5", "sonnet-5.5" and "haiku-5.5".
+               For Codex: "astra" tracks the current Astra (gpt-6.3-astra). Pin it with "6.3" or "6.3-astra",
+               or select the previous release with "6.2" or "6.2-astra". "sol" and "codex" select gpt-6.2-sol
+               (default). Other choices include "terra" (gpt-6.1-terra), "luna" (gpt-6-luna) and "reserve".
+               For Gemini: "helium" (gemini-helium), "4-helium" (gemini-4-helium), "carbon", "neon", "hydrogen",
+               "argon" (redirects to Carbon for existing projects only), "pro" (3.1 Pro Preview, default),
+               "flash"/"video" (3.8 Flash). For native video, use @clip.mp4 with the clip in working_dir.
+               Claude, Codex and Gemini also accept full model names.
+               For Kimi Code 2.x: "k3.1"/"k3.1-pro"/"latest"/"thinking" (K3.1 Pro, default), "code" (K2.8 Preview),
+               "highspeed"/"k3.1-pro-highspeed", "k2.7-code-highspeed", "k3" and "k3-256k" (both retiring),
+               or the six registered kimi-code/ catalog IDs. k2.6, k2.7 and k2.7-code fail at launch.
                Use spin_harnesses() to see all available models.
         timeout: Kill spool after this many seconds (default: no timeout).
                  Exception: spools tagged with a review marker ("review", "fell-r1"
@@ -11498,13 +11504,10 @@ def _codex_respin_sync(session_id: str, prompt: str, original_spool: Optional[di
 # rolling "latest of this tier" names and are passed through untouched so they
 # keep tracking whatever the CLI considers current; they're listed here so
 # spin_harnesses() can advertise them. Versioned aliases pin a generation.
-# Checked 2026-11-19: https://platform.claude.com/docs/en/models/overview
+# Checked 2026-12-18: https://platform.claude.com/docs/en/models/overview
 # and https://code.claude.com/docs/en/model-config. Direct Anthropic defaults
-# are Fable 5.2 and Opus/Sonnet/Haiku 5.5; other providers and environment
-# overrides can resolve rolling aliases differently. No existing pin's target
-# was confirmed retired. Sonnet/Haiku 5.5 passed one-line CLI probes; the
-# Fable 5.2 probe reached its budget cap without a final answer. See the dated
-# model refresh report for catalog sources and probe limitations.
+# are Fable 5.2 and Opus/Sonnet/Haiku 5.5. Other providers and environment
+# overrides can resolve rolling aliases differently. See docs/MODEL_REFRESH_2026_12_18.md.
 CLAUDE_MODEL_ALIASES = {
     "haiku": "haiku",
     "sonnet": "sonnet",
@@ -11515,7 +11518,7 @@ CLAUDE_MODEL_ALIASES = {
     "opus-5.5": "claude-opus-5-5",
     "sonnet-5.5": "claude-sonnet-5-5",
     "haiku-5.5": "claude-haiku-5-5",
-    # Previous generations retained; no confirmed retirement as of 2026-11-19.
+    # Previous pins retained. The retired Sonnet 4.5 had no shortcut here.
     "fable-5.1": "claude-fable-5-1",
     "sonnet-5": "claude-sonnet-5",
     "haiku-4.5": "claude-haiku-4-5",
@@ -11545,26 +11548,23 @@ def _is_fable_model(model) -> bool:
 
 
 # Short aliases for common Codex/OpenAI models. Anything not here passes through.
-# Checked 2026-11-19: https://developers.openai.com/api/docs/models and
-# https://developers.openai.com/api/docs/deprecations, plus the authenticated
-# https://chatgpt.com/backend-api/codex/models?client_version=0.170.0 catalog.
-# The same account queried with 0.154.0 returns an older list: a fresh cache is
-# not sufficient unless its client_version is current. The current catalog
-# includes 6.2 Astra/Sol, 6.1 Sol/Terra, 6 Astra/Sol/Luna, Reserve and 5.6 tiers.
-# Terra 6.1 requires Codex >=0.159.0; inspect the launch-time binary/version,
-# not just the interactive shell. Existing spools recorded 0.154.0 while the
-# shell resolved 0.170.0. Account catalog presence is not an inference test.
-# The 5.1 Codex Max/Mini and 4.1 Nano targets are retired; their aliases were
-# removed. 5.3 Codex, 5.4 Nano and 5.1 remain until shutdown on 2027-04-01.
-# The previously claimed 5.5/5.5 Pro retirement was not reconfirmed; keep pins.
+# Checked 2026-12-18: https://developers.openai.com/api/docs/models/gpt-6.3-astra
+# and https://chatgpt.com/backend-api/codex/models?client_version=0.170.0.
+# The client-specific catalog added 6.3 Astra and still lists both 6.2 models.
+# No 6.3 Sol, Terra or Luna was confirmed. Terra 6.1 requires Codex >=0.159.0.
+# https://developers.openai.com/api/docs/deprecations dates the API shutdown
+# of gpt-5 and gpt-5-mini to 2026-12-11. Keep 4.1 and 4.1-mini until 2027-01-14
+# and 5.3 Codex, 5.4 Nano and 5.1 until 2027-04-01.
 CODEX_DEFAULT_MODEL = "gpt-6.2-sol"
 CODEX_MODEL_ALIASES = {
     # Rolling capability tiers and explicit generation pins.
-    "astra": "gpt-6.2-astra",
+    "astra": "gpt-6.3-astra",
     "sol": "gpt-6.2-sol",
     "codex": "gpt-6.2-sol",
     "terra": "gpt-6.1-terra",
     "luna": "gpt-6-luna",
+    "6.3": "gpt-6.3-astra",
+    "6.3-astra": "gpt-6.3-astra",
     "6.2": "gpt-6.2-astra",
     "6.2-astra": "gpt-6.2-astra",
     "6.2-sol": "gpt-6.2-sol",
@@ -11581,7 +11581,7 @@ CODEX_MODEL_ALIASES = {
     "5.6-sol": "gpt-5.6-sol",
     "5.6-terra": "gpt-5.6-terra",
     "5.6-luna": "gpt-5.6-luna",
-    # GPT-5.5 pins: retirement needs account/product-specific evidence.
+    # GPT-5.5 pins remain documented for the API. ChatGPT access is unconfirmed.
     "5.5": "gpt-5.5",
     "5.5-pro": "gpt-5.5-pro",
     # Deprecated, but not yet retired.
@@ -11590,9 +11590,7 @@ CODEX_MODEL_ALIASES = {
     "5.4": "gpt-5.4",
     "5.4-mini": "gpt-5.4-mini",
     "5.4-nano": "gpt-5.4-nano",
-    # GPT-5 / 5.1 base
-    "5": "gpt-5",
-    "5-mini": "gpt-5-mini",
+    # GPT-5.1 base
     "5.1": "gpt-5.1",
     # GPT-4.1 series — cheap no-reasoning text
     "4.1": "gpt-4.1",
@@ -11607,28 +11605,32 @@ CODEX_MODEL_ALIASES = {
 # used by Claude Code and Codex harnesses.
 
 # Short aliases for common models. Anything not here passes through to the CLI.
-# Checked 2026-11-19: https://aistudio.google.com/docs/models and the live
-# GET /v1beta/models catalog. Gemini 4 Carbon/Neon/Hydrogen/Argon all advertise
-# generateContent. Hydrogen is a default candidate pending CLI smoke validation;
-# the provider has not equated "Pro" with any element name. Keep Pro explicit.
-# No existing endpoints were confirmed shut down; redirecting older IDs remain.
+# Checked 2026-12-18: https://aistudio.google.com/docs/latest-model and the live
+# GET /v1beta/models catalog. Both Helium IDs advertise generateContent. Google
+# recommends gemini-helium for general use. Keep the default pending CLI validation
+# and keep the Pro shortcuts explicit. For provider-side redirects below, see
+# https://aistudio.google.com/docs/deprecations.
 # Speech/image/video-generation/managed-agent models are outside this text scope.
 # CLI/account availability can differ from the API catalog. See docs/GEMINI_VIDEO.md.
 GEMINI_DEFAULT_MODEL = "gemini-3.1-pro-preview"
 GEMINI_MODEL_ALIASES = {
+    "helium": "gemini-helium",
+    "4-helium": "gemini-4-helium",
     "carbon": "gemini-4-carbon",
     "4-carbon": "gemini-4-carbon",
     "neon": "gemini-4-neon",
     "4-neon": "gemini-4-neon",
     "hydrogen": "gemini-4-hydrogen",
     "4-hydrogen": "gemini-4-hydrogen",
+    # Since Dec 15, existing projects get Carbon at Carbon rates. New projects cannot use Argon.
     "argon": "gemini-4-argon",
     "4-argon": "gemini-4-argon",
     "flash": "gemini-3.8-flash",
     "pro": "gemini-3.1-pro-preview",
     "video": "gemini-3.8-flash",
     "flash-lite": "gemini-3.5-flash-lite",
-    # Explicit older models remain available without pinning the generic aliases.
+    # Since Dec 1, Google redirects 2.5 Flash to 3.5 Flash-Lite and 2.5 Pro to 3.8 Flash.
+    # 2.5 Flash-Lite is restricted to prior users. Preserve the requested IDs.
     "2.5-flash": "gemini-2.5-flash",
     "2.5-pro": "gemini-2.5-pro",
     "2.5-flash-lite": "gemini-2.5-flash-lite",
@@ -11638,6 +11640,7 @@ GEMINI_MODEL_ALIASES = {
     "3.1-pro": "gemini-3.1-pro-preview",
     "3.1-flash-lite": "gemini-3.1-flash-lite",
     "3.1-customtools": "gemini-3.1-pro-preview-customtools",
+    # Google redirects 3.5 Flash to 3.6 and 3.7 Flash to 3.8.
     "3.5-flash": "gemini-3.5-flash",
     "3.5-flash-lite": "gemini-3.5-flash-lite",
     "3.6-flash": "gemini-3.6-flash",
@@ -11649,7 +11652,9 @@ GEMINI_MODEL_ALIASES = {
 }
 
 # Kimi Code 2.x subscription catalog, verified with CLI 2.7.0 on 2026-11-20.
-# Explicit version aliases never fall back to a different model.
+# On 2026-12-18 https://www.kimi.com/code/docs/en/kimi-code/models.html still
+# listed the six registered IDs. K3 and K3 256K are retiring, with conflicting
+# cutoff evidence and no fresh subscription check. Never substitute another pin.
 KIMI_DEFAULT_MODEL = "kimi-code/k3.1-pro"
 KIMI_MODEL_ALIASES = {
     "latest": KIMI_DEFAULT_MODEL,
@@ -14845,7 +14850,17 @@ def main():
     spin_parser.add_argument(
         "--model",
         "-m",
-        help="Model to use (e.g. haiku/sonnet/opus/fable or pinned fable-5.2/opus-5.5/sonnet-5.5/haiku-5.5 for Claude, astra/sol (6.2 default)/terra/luna/reserve for Codex, carbon/neon/hydrogen/argon/pro (default)/flash/video for Gemini, k3.1 (K3.1 Pro default)/latest/thinking/code (K2.8 Preview)/k3/k3-256k/highspeed/k2.7-code-highspeed for Kimi Code 2.x)",
+        help=(
+            "Claude accepts rolling aliases haiku/sonnet (default)/opus/fable or pins like sonnet-5.5. "
+            "Codex defaults to 6.2 Sol (sol/codex). The rolling astra alias selects 6.3 Astra. "
+            "Pin with 6.3/6.3-astra or 6.2/6.2-astra. Also terra/luna/reserve. "
+            "Gemini accepts pro (default), helium (gemini-helium), 4-helium (gemini-4-helium), "
+            "carbon/neon/hydrogen/flash/video or argon (existing projects only, billed as Carbon). "
+            "Claude, Codex and Gemini also accept full model names. "
+            "Kimi Code 2.x requires a registered subscription model, e.g. k3.1 (K3.1 Pro default), "
+            "latest, thinking, code (K2.8 Preview), highspeed or k2.7-code-highspeed. "
+            "k3 and k3-256k are retiring."
+        ),
     )
     spin_parser.add_argument(
         "--harness",

@@ -36,7 +36,7 @@ Spindle abstracts the underlying AI agent implementation through a "harness" lay
 ### Claude Code (Default)
 
 **CLI:** `claude` (Anthropic's Claude Code CLI)
-**Models:** Claude Fable, Opus, Sonnet, Haiku (Fable 5.2, Opus/Sonnet/Haiku 5.5 on direct Anthropic as of 2026-11-19; provider overrides can differ)
+**Models:** Claude Fable, Opus, Sonnet, Haiku (Fable 5.2, Opus/Sonnet/Haiku 5.5 on direct Anthropic as of 2026-12-18, subject to provider overrides)
 **Strengths:** Complex reasoning, architecture design, code review
 
 The Claude Code harness is Spindle's default and most capable option. It excels at:
@@ -57,8 +57,14 @@ spin("Refactor auth to use dependency injection", working_dir="/project")
 ### Codex CLI
 
 **CLI:** `codex` (OpenAI's Codex CLI)
-**Models:** GPT-6.2 Astra/Sol (`astra`/`sol`; Sol is the default), GPT-6.1 Terra (`terra`, requires Codex >=0.159.0), GPT-6 Luna (`luna`), GPT-Reserve (`reserve`); see [CODEX_SETUP.md](CODEX_SETUP.md) for what the ChatGPT-account route serves
+**Models:** GPT-6.2 Sol (`sol`, `codex`, default), GPT-6.3 Astra (`astra`), GPT-6.1 Terra (`terra`, requires Codex >=0.159.0), GPT-6 Luna (`luna`) and GPT-Reserve (`reserve`).
 **Strengths:** Speed, quick edits, prototyping
+
+On a fresh spin, `astra` tracks Spindle's current Astra release. Pin 6.3 with
+`6.3` or `6.3-astra` and 6.2 with `6.2` or `6.2-astra`. Full model IDs still
+work as inputs, including after removal of the `5` and `5-mini` shortcuts.
+See [Codex model selection](CODEX_SETUP.md#model-selection) for account limits
+and the ChatGPT-specific handling of `gpt-5.6`.
 
 The Codex harness prioritizes speed over depth. Ideal for:
 - Quick bug fixes and simple edits
@@ -84,7 +90,7 @@ spin(prompt="Add error handling to process_data()", harness="codex", working_dir
 ### Gemini CLI
 
 **CLI:** `gemini` (Google's Gemini CLI)
-**Models:** Gemini 4 Carbon/Neon/Hydrogen/Argon, 3.8 Flash, 3.1 Pro Preview (default), 3.5 Flash-Lite, and explicit older aliases
+**Models:** Gemini Helium, Gemini 4 Helium/Carbon/Neon/Hydrogen, 3.8 Flash, 3.1 Pro Preview (default), 3.5 Flash-Lite, and explicit older aliases
 **Strengths:** Generous free tier, good for quick tasks
 
 The Gemini harness uses Google's Gemini CLI in headless mode. It's a full agent with tool use, file access, and multi-step reasoning. Auth is handled by the CLI (Google account login or API key).
@@ -95,15 +101,18 @@ spin(prompt="Summarize this codebase", harness="gemini", working_dir="/path/to/p
 ```
 
 **Model aliases:**
+- `"helium"` → `gemini-helium` (Google's general-use recommendation)
+- `"4-helium"` → `gemini-4-helium` (a separate catalog ID)
 - `"carbon"` / `"4-carbon"` → `gemini-4-carbon`
 - `"neon"` / `"4-neon"` → `gemini-4-neon`
 - `"hydrogen"` / `"4-hydrogen"` → `gemini-4-hydrogen`
-- `"argon"` / `"4-argon"` → `gemini-4-argon`
+- `"argon"` / `"4-argon"` → `gemini-4-argon`. Since December 15, 2026, Google routes existing projects to Carbon at Carbon rates and rejects new projects.
 - `"flash"` / `"video"` / `"3.8-flash"` → `gemini-3.8-flash`
 - `"pro"` / `"3-pro"` → `gemini-3.1-pro-preview` (3 Pro Preview has shut down)
 - `"3.1-pro"` → `gemini-3.1-pro-preview`
 - `"flash-lite"` / `"3.5-flash-lite"` → `gemini-3.5-flash-lite`
-- `"2.5-pro"`, `"2.5-flash"`, `"2.5-flash-lite"` → the corresponding 2.5 models
+- `"2.5-pro"` and `"2.5-flash"` retain the 2.5 request IDs. Since December 1, 2026, Google routes them to 3.8 Flash and 3.5 Flash-Lite respectively. Only prior users can request `"2.5-flash-lite"`.
+- Google redirects `"3.5-flash"` to 3.6 Flash and `"3.7-flash"` to 3.8 Flash. Spindle sends the original IDs.
 - No model specified → `gemini-3.1-pro-preview`; Spindle selects it explicitly
 - Any other string passes through to the CLI as-is
 
@@ -126,8 +135,7 @@ The stored result is the last assistant answer, excluding tool-call preambles, t
 
 - Default / `latest` / `thinking` / `k3.1` / `k3.1-pro`: `kimi-code/k3.1-pro`.
 - `code`: `kimi-code/kimi-for-coding` (K2.8 Preview). Standard K2.7 Code is absent from the subscription.
-- `k3`: `kimi-code/k3`.
-- `k3-256k`: `kimi-code/k3-256k`.
+- `k3` → `kimi-code/k3` and `k3-256k` → `kimi-code/k3-256k`. Both are retiring. The cutoff remains unconfirmed, so Spindle keeps both pins without substitution.
 - `highspeed` / `k3.1-pro-highspeed`: `kimi-code/k3.1-pro-highspeed`.
 - `k2.7-code-highspeed`: `kimi-code/kimi-for-coding-highspeed` (K2.7 Code Highspeed at verification time). The server can re-point this unversioned ID.
 - `k2.6`, `k2.7`, `k2.7-code`: unavailable on this subscription; fail before launch, without substitution.
@@ -136,12 +144,13 @@ Full `kimi-code/` IDs must belong to the six verified catalog IDs and be registe
 
 Every launch except `full` without shard intent retains Spindle's bwrap boundary described below. Shared permission names do not narrow tool powers inside that boundary; `readonly` is a compatibility label, not an enforced read-only mode. Bubblewrap is required for contained launches.
 
-Catalog checked 2026-11-19. Gemini Hydrogen remains a default candidate;
-`pro`, `3-pro`, and `3.1-pro` stay explicitly on 3.1 Pro Preview. The Kimi
-subscription catalog supersedes the earlier prepaid-account aliases.
+The December 18, 2026 audit confirmed that both Helium IDs advertise
+`generateContent`. Gemini's default stays on 3.1 Pro Preview pending CLI
+validation. The Pro aliases explicitly select that release independently of
+the default. The November 20 Kimi Code migration superseded the prepaid aliases.
 Profile discovery includes each profile's `model_aliases` as `models`; profiles
 without aliases advertise an empty object. This does not modify lodged profiles.
-See [refresh evidence, retained pins, and open decisions](MODEL_REFRESH_2026_11_19.md).
+See [refresh evidence, retained pins, and open decisions](MODEL_REFRESH_2026_12_18.md).
 
 ## Unified API
 

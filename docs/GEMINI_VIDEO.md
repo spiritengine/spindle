@@ -2,11 +2,12 @@
 
 Research and implementation plan, 2026-09-13. Findings below are historical.
 
-Current-use note, 2026-11-19: `astra` now selects `gpt-6.2-astra`; `6-astra`
-preserves the original model. Gemini's `video` alias still selects 3.8 Flash,
-and the default remains 3.1 Pro Preview. New Gemini 4 element aliases have
-catalog evidence, but no new video validation; Hydrogen remains a candidate
-default. See [model refresh evidence](MODEL_REFRESH_2026_11_19.md).
+Current use as of 2026-12-18. Gemini's `video` alias still selects 3.8 Flash
+and the default remains 3.1 Pro Preview. The catalog lists `gemini-helium`
+and `gemini-4-helium` (`helium` and `4-helium`). Neither has a new CLI or
+video test here. On fresh Codex spins, `astra` selects `gpt-6.3-astra`,
+`6.2-astra` pins the previous release and `6-astra` selects the model tested
+below. See [model refresh evidence](MODEL_REFRESH_2026_12_18.md).
 
 Astra was already present in commit 039c8eb: `harness="codex", model="astra"`
 selects `gpt-6-astra`. Its discovery and command-construction tests pass.
