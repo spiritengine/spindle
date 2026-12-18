@@ -90,7 +90,7 @@ spin(prompt="Add error handling to process_data()", harness="codex", working_dir
 ### Gemini CLI
 
 **CLI:** `gemini` (Google's Gemini CLI)
-**Models:** Gemini Helium, Gemini 4 Helium/Carbon/Neon/Hydrogen, 3.8 Flash, 3.1 Pro Preview (default), 3.5 Flash-Lite, and explicit older aliases
+**Models:** Gemini Helium, Gemini 4 Helium/Carbon/Neon/Hydrogen, Gemini 4 Argon (redirected to Carbon for existing projects), 3.8 Flash, 3.1 Pro Preview (default), 3.5 Flash-Lite, and explicit older aliases
 **Strengths:** Generous free tier, good for quick tasks
 
 The Gemini harness uses Google's Gemini CLI in headless mode. It's a full agent with tool use, file access, and multi-step reasoning. Auth is handled by the CLI (Google account login or API key).
@@ -150,7 +150,7 @@ validation. The Pro aliases explicitly select that release independently of
 the default. The November 20 Kimi Code migration superseded the prepaid aliases.
 Profile discovery includes each profile's `model_aliases` as `models`; profiles
 without aliases advertise an empty object. This does not modify lodged profiles.
-See [refresh evidence, retained pins, and open decisions](MODEL_REFRESH_2026_12_18.md).
+See [refresh evidence and retained pins](MODEL_REFRESH_2026_12_18.md).
 
 ## Unified API
 
