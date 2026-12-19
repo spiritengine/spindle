@@ -182,7 +182,7 @@ spool_id = spin(prompt="Quick edit task", harness="codex", working_dir="/path/to
 - `working_dir` - Required project directory for every harness
 - `wait` - True waits for the result; False returns the ID immediately
 - `wait_timeout` - Optional wait deadline, which does not stop the spool
-- `harness` - "claude-code", "codex", "gemini", "kimi", or a lodged profile name (use `spin_harnesses()` to discover)
+- `harness` - "claude-code", "codex", "gemini", "kimi", "antigravity", or a lodged profile name (use `spin_harnesses()` to discover)
 - `model` - Model to use (harness-specific)
 - `timeout` - Auto-kill after N seconds
 - `tags` - Organization tags
@@ -267,7 +267,9 @@ This means you can work with spools without remembering which harness created th
 
 ## Session Continuity
 
-All harnesses support session continuity through `respin()`:
+Use `respin()` for session continuity with Claude Code, Codex, Gemini or Kimi.
+Antigravity stores its conversation ID for inspection. A retry starts a new
+Antigravity conversation with the saved launch policy.
 
 **Claude Code:**
 - Uses `--resume <session_id>` flag
@@ -422,6 +424,56 @@ refused (see [Codex Sandbox Enforcement](#codex-sandbox-enforcement)).
 
 The mapping happens automatically in `_codex_spin_sync()`, and the tier that was actually
 passed is stored on the spool record as `sandbox` (alongside the requested `permission`).
+
+### Antigravity Permissions and Runtime
+
+Antigravity runs the official `agy` in embedded headless mode. The launch
+policy and stream parser are based on agy 1.6.1. The Spindle
+service's user must already be signed in with a personal Google account.
+Spindle verifies `agy login --status` in the worker's launch context. Every
+invocation supplies `useG1Credits: false` as a temporary setting and selects the
+default account provider. Spindle filters API keys, Cloud billing variables
+and provider overrides from the worker environment. Launches using the
+interactive settings refuse an explicit alternate provider in that file.
+Use `agy models` to check the account's model catalog. [CLI reference](https://antigravity.google/docs/cli/reference/)
+
+- `careful` pins Google's auto mode and the terminal sandbox. Google's
+  evaluator can approve commands to run outside the terminal sandbox. Use trusted working
+  directories and review their agent customizations and integrations.
+- `readonly` and `manual` add a Bubblewrap filesystem boundary. The workspace
+  and host filesystem are mounted read-only. Shell reads remain available.
+- `research` uses auto mode and permits public URL reads. The same outer
+  boundary grants writes only at the selected output path and the private
+  runtime mounts. A `dir:` target grants that directory tree. A `file:` target
+  grants the file itself, creating an empty file if needed. Write it in place
+  because the parent directory stays read-only. A `site:` target posts
+  through SKEIN. Ask ordinary auto review to assess SKEIN commands that need
+  the host Python installation and local network. An attempt inside the
+  terminal sandbox can fail with `ModuleNotFoundError`.
+- `shard` and `careful+shard` add the outer boundary around the worktree and
+  the Git paths needed for commits. `research+shard` grants only its research
+  output and private runtime writes. Spindle tests Bubblewrap and the Linux
+  namespace prerequisites in the launch context before running agy.
+- `full` passes `--dangerously-skip-permissions` and disables agy's terminal
+  sandbox. With shard intent, the outer worktree boundary still applies.
+
+Contained workers get a private tmpfs at the Antigravity CLI data directory
+and scratch space at `$TMPDIR` (`/dev/shm`). The runtime can write there while
+the interactive settings and history on disk stay outside those mounts.
+The worker can still read host files and reach host services over the shared
+network and local sockets, including the desktop keyring when the worker
+account can access it. The filesystem mounts constrain direct writes by the
+worker. Trust the task, working directory, writable target and configured
+services with the access you give the worker. [Google's auto mode](https://antigravity.google/docs/cli/modes/)
+
+Spindle captures agy's stream and requires a successful final response and a
+clean process exit. Explicit tool permission refusals fail the spool even on
+exit 0. Spindle stores the conversation ID as `session_id` and copies the
+reported `input_tokens`, `output_tokens`, `thinking_tokens`,
+`cache_read_tokens` and `total_tokens` into `cost`, including failed runs
+when the counts are available. Inspect captured events with `spindle reap`.
+Contained history is disposable, so Spindle rejects Antigravity respins.
+[Headless output](https://antigravity.google/docs/cli/headless/)
 
 ### Kimi Filesystem Containment
 

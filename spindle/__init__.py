@@ -110,6 +110,7 @@ else:
         if warnings.showwarning is _showwarning_without_authlib_noise:
             warnings.showwarning = _real_showwarning
 
+from . import antigravity  # noqa: E402
 from ._version import __version__  # noqa: E402
 from .archive_locations import SPOOL_ARCHIVE_DIRNAME, archive_location_guard  # noqa: E402
 from .namespace_owner import (  # noqa: E402
@@ -297,7 +298,7 @@ SPINDLE_PROFILES_DIR = SPINDLE_HOME / "profiles"
 SPINDLE_ENV_FILE = SPINDLE_HOME / "env"
 
 # Built-in harness names. These always win over a same-named lodged profile.
-BUILTIN_HARNESSES = {"claude-code", "codex", "gemini", "kimi"}
+BUILTIN_HARNESSES = {"claude-code", "codex", "gemini", "kimi", "antigravity"}
 
 # Executable each built-in harness shells out to, in the order doctor reports
 # them. The value is what has to be on PATH for that harness to run at all.
@@ -306,6 +307,7 @@ HARNESS_COMMANDS = {
     "codex": "codex",
     "gemini": "gemini",
     "kimi": "kimi",
+    "antigravity": "agy",
 }
 
 # HTTP endpoint of the spindle service. Both are env-overridable so a second
@@ -6162,7 +6164,9 @@ def _spawn_detached(
     _get_owner_exit_path(spool_id).unlink(missing_ok=True)
 
     spool = _read_spool(spool_id) or {}
-    process_env = _process_env(env)
+    # Antigravity's startup probes and the owner launch share a filtered
+    # snapshot. Merging the service env again could restore a metered provider.
+    process_env = dict(env or {}) if spool.get("harness") == "antigravity" else _process_env(env)
     # Filter after the final merge, including file edits since Kimi preflight.
     if spool.get("harness") == "kimi" and (spool.get("filesystem_boundary") or {}).get("kind") == "bwrap":
         process_env = _kimi_contained_spawn_env(process_env)
@@ -6632,6 +6636,9 @@ async def spin(
                     skein post works. A careful codex spool cannot commit (.git stays
                     read-only); a shard spool is refused if codex's sandbox cannot
                     start inside the wrapper.
+                    Antigravity uses Google's auto review for careful and research.
+                    Its outer filesystem boundary applies to readonly, research
+                    and shards. Full skips native approval and terminal sandboxing.
         research_target: Required for permission="research" or "research+shard".
                          Accepted forms: site:<id>, file:<absolute-path>, dir:<absolute-path>.
         shard: Run in isolated git worktree (SKEIN-aware with graceful fallback)
@@ -6651,6 +6658,8 @@ async def spin(
                For Kimi Code 2.x: "k3.1"/"k3.1-pro"/"latest"/"thinking" (K3.1 Pro, default), "code" (K2.8 Preview),
                "highspeed"/"k3.1-pro-highspeed", "k2.7-code-highspeed", "k3" and "k3-256k" (both retiring),
                or the six registered kimi-code/ catalog IDs. k2.6, k2.7 and k2.7-code fail at launch.
+               Antigravity takes personal agy model slugs with effort suffixes,
+               for example "gemini-4-hydrogen-low" (default) or "gemini-4-neon-high".
                Use spin_harnesses() to see all available models.
         timeout: Kill spool after this many seconds (default: no timeout).
                  Exception: spools tagged with a review marker ("review", "fell-r1"
@@ -6658,7 +6667,7 @@ async def spin(
                  90 min) when this is not set. Override SPINDLE_REVIEW_TIMEOUT env var
                  to change the default. Pass timeout=0 explicitly to disable.
         skeinless: Skip SKEIN context injection for shard agents (default: False)
-        harness: Which harness to use - "claude-code" (default), "codex", "gemini", "kimi",
+        harness: Which harness to use - "claude-code" (default), "codex", "gemini", "kimi", "antigravity",
                  or the name of a lodged profile. A profile resolves to a base harness plus
                  overrides (model, alt-endpoint env, extra CLI flags); built-in names win
                  over a same-named profile. Use spin_harnesses() to see what's available.
@@ -6762,10 +6771,11 @@ async def spin(
             research_target=research_target,
             require_research_target=permission in {"research", "research+shard"},
         )
-    elif harness_lower == "kimi":
+    elif harness_lower in {"kimi", "antigravity"}:
         use_shard = shard or (permission and "shard" in permission)
+        launch = _antigravity_spin_sync if harness_lower == "antigravity" else _kimi_spin_sync
         result = await asyncio.to_thread(
-            _kimi_spin_sync,
+            launch,
             prompt,
             working_dir,
             model,
@@ -7511,6 +7521,8 @@ def _respin_sync(handle: str, prompt: str, rebuild: bool = False) -> str:
     # timed-out-with-session spool resumable and avoids mislabeling unknown
     # statuses as "still running".
     status = original_spool.get("status", "unknown")
+    if original_spool.get("harness") == "antigravity":
+        return "Error: Antigravity respin is unavailable; use spin or spool_retry to start a fresh run."
     if status in ("pending", "running"):
         return (
             f"Spool '{original_spool.get('id', handle)}' is not in a resumable "
@@ -7742,8 +7754,8 @@ async def respin(
     Continue a session; blocks until the new spool finishes and returns its result.
     With wait=False returns the ID immediately; call spin_wait to be notified.
 
-    Auto-detects the harness (claude-code, codex, gemini, kimi) from the
-    original spool. An unavailable provider session produces a terminal respin
+    Auto-detects the harness from the original spool. Antigravity requires a
+    fresh spin or retry. An unavailable provider session produces a terminal respin
     error; its saved transcript remains available for manual reconstruction in
     a separate conversation. A Claude spool that parked waiting on background
     tasks (error_kind=headless_background_wait) is not resumed —
@@ -8535,9 +8547,10 @@ async def spool_retry(spool_id: str) -> str:
             tags_str,
             spool.get("env"),
         )
-    elif harness_lower == "kimi":
+    elif harness_lower in {"kimi", "antigravity"}:
+        launch = _antigravity_spin_sync if harness_lower == "antigravity" else _kimi_spin_sync
         return await asyncio.to_thread(
-            _kimi_spin_sync,
+            launch,
             spool.get("prompt", ""),
             spool.get("working_dir"),
             spool.get("model"),
@@ -8546,8 +8559,10 @@ async def spool_retry(spool_id: str) -> str:
             tags_str,
             spool.get("env"),
             permission=spool.get("permission"),
-            shard=_permission_implies_shard(spool.get("permission")) or bool(spool.get("shard")),
+            shard=_permission_implies_shard(spool.get("permission"))
+            or bool(spool.get("shard") or (harness_lower == "antigravity" and spool.get("shard_requested"))),
             base_branch=spool.get("base_branch"),
+            skeinless=bool(spool.get("skeinless")) if harness_lower == "antigravity" else False,
             research_target=spool.get("research_target"),
         )
     else:
@@ -8982,6 +8997,12 @@ def _get_harnesses() -> dict:
             "models": KIMI_MODEL_ALIASES,
             "default_model": KIMI_DEFAULT_MODEL,
             "requires": "Kimi Code CLI 2.x (kimi), logged in to managed:kimi-code",
+        },
+        "antigravity": {
+            "models": antigravity.MODEL_ALIASES,
+            "default_model": antigravity.DEFAULT_MODEL,
+            "requires": "Google Antigravity CLI (agy) with personal Google OAuth; bubblewrap for readonly, research and shards",
+            "note": "Full effort-suffixed personal model slugs pass through to agy. Respin is unavailable.",
         },
     }
     for name, prof in _discover_profiles().items():
@@ -12048,6 +12069,188 @@ def _kimi_bwrap_wrap(
     return command
 
 
+def _antigravity_spin_sync(
+    prompt: str,
+    working_dir: Optional[str],
+    model: Optional[str],
+    system_prompt: Optional[str],
+    timeout: Optional[int],
+    tags: Optional[str],
+    env: Optional[Dict[str, str]],
+    permission: Optional[str] = None,
+    shard: bool = False,
+    base_branch: Optional[str] = None,
+    skeinless: bool = False,
+    research_target: Optional[str] = None,
+    require_research_target: bool = False,
+) -> str:
+    """Run the official agy CLI through Spindle's normal logical owner."""
+    if not working_dir or not Path(working_dir).is_dir():
+        return "Error: Antigravity working_dir must be an existing directory."
+    working_dir = str(Path(working_dir).resolve())
+    permission = permission or "careful"
+    shard = shard or _permission_implies_shard(permission)
+    conflict = _readonly_shard_conflict_error(permission, shard)
+    if conflict:
+        return f"Error: {conflict}"
+    tier = _base_permission_tier(permission)
+    tier = {"shard": "careful", "manual": "readonly"}.get(tier, tier)
+    if tier not in {"careful", "readonly", "research", "full"}:
+        return f"Error: Unknown Antigravity permission {permission!r}."
+    if research_target and tier != "research":
+        return "Error: Antigravity research_target requires research permission."
+
+    # The service installation selects executables and the Google account.
+    # An individual spin's environment cannot select another HOME or PATH.
+    home = Path.home().resolve()
+    state = home / ".gemini" / "antigravity-cli"
+    caller_env = {key: value for key, value in (env or {}).items() if key.startswith("SKEIN_")}
+    launch_env = antigravity.child_env(_process_env(caller_env), home)
+    launch_env["PATH"] = os.environ.get("PATH", os.defpath)
+    binary = shutil.which(HARNESS_COMMANDS["antigravity"], path=launch_env["PATH"])
+    if not binary:
+        return "Error: Google Antigravity CLI 'agy' was not found on PATH."
+    binary = str(Path(binary).resolve())
+    contained = shard or tier in {"readonly", "research"}
+    bwrap = shutil.which("bwrap") if contained else None
+    if contained and not bwrap:
+        return "Error: Antigravity readonly, research and shard launches require bubblewrap."
+    if bwrap:
+        bwrap = str(Path(bwrap).resolve())
+
+    try:
+        resolved_model = antigravity.model_slug(model)
+        target = (
+            _validate_research_target(research_target, working_dir)
+            if tier == "research" or require_research_target
+            else None
+        )
+        if not contained:
+            antigravity.check_interactive_provider(state)
+    except (OSError, ValueError) as exc:
+        return f"Error: {exc}"
+
+    base_branch = base_branch or _detect_default_branch(working_dir)
+    tag_list = list(dict.fromkeys([*(tag.strip() for tag in (tags or "").split(",") if tag.strip()), "antigravity"]))
+    timeout, timeout_disabled = _resolve_launch_timeout(timeout, tag_list)
+    spool_id = "antigravity-" + str(uuid.uuid4())[:8]
+    spool = {
+        "id": spool_id,
+        "status": "pending",
+        "harness": "antigravity",
+        "working_dir": working_dir,
+        "launch_working_dir": working_dir,
+        "shard_requested": shard,
+        "base_branch": base_branch,
+        "permission": permission,
+        "research_target": research_target,
+        "model": resolved_model,
+        "prompt": prompt,
+        "system_prompt": system_prompt,
+        "skeinless": skeinless,
+        "tags": tag_list,
+        "timeout": timeout,
+        "timeout_disabled": timeout_disabled,
+        "env": caller_env,
+        "created_at": datetime.now().isoformat(),
+        "completed_at": None,
+        "session_id": None,
+        "result": None,
+        "error": None,
+    }
+    success, error = _try_reserve_slot_and_create(
+        spool_id,
+        initial_status="pending",
+        reservation_metadata=spool,
+    )
+    if not success:
+        return error
+
+    cwd = working_dir
+    shard_info = _detect_existing_shard(cwd) if shard else None
+    shard_created = False
+    if shard and not shard_info:
+        shard_info, shard_error = _spawn_shard(spool_id, cwd, base_branch=base_branch)
+        if not shard_info:
+            error = f"Failed to create SHARD worktree. {shard_error or 'Check git repo status.'}"
+            _record_pre_spawn_failure(spool_id, error)
+            return f"Error: {error}"
+        shard_created = True
+        cwd = str(Path(shard_info["worktree_path"]).resolve())
+
+    spool.update(
+        execution_cwd=cwd,
+        shard=shard_info,
+        shard_created_by_spool=shard_created,
+        shard_source_dir=working_dir if shard_created else None,
+    )
+
+    prefix = []
+    writable = []
+    try:
+        if bwrap:
+            grants = []
+            if shard_info and tier != "research":
+                root = shard_info["worktree_path"]
+                grants = [Path(path) for path in (root, *_codex_shard_git_write_paths(root))]
+            prefix, writable = antigravity.containment(
+                bwrap,
+                cwd,
+                state,
+                grants,
+                [home / ".gemini", home / ".config", Path(binary), Path(bwrap), SPINDLE_DIR.resolve()],
+                target,
+            )
+        antigravity.startup_probe(prefix, binary, cwd, launch_env, state, writable, tier != "full")
+    except (OSError, ValueError) as exc:
+        _record_pre_spawn_failure(spool_id, str(exc), spool)
+        return f"Error: {exc}"
+
+    effective_prompt = prompt
+    if target:
+        note = None
+        if target["type"] == "site":
+            note = (
+                "SKEIN needs the host Python installation and the local network. "
+                "A plain skein invocation inside the terminal sandbox can fail with ModuleNotFoundError. "
+                "Ask Antigravity auto mode to assess the SKEIN command for execution outside the "
+                "terminal sandbox through its ordinary review. The outer filesystem boundary still applies."
+            )
+        elif target["type"] == "file":
+            note = "Write the report in place. Its parent directory is read-only."
+        effective_prompt = _research_target_preamble(target, sandbox_note=note) + prompt
+    elif shard_info:
+        finish = "After completing work, commit it with git add -A and git commit.\n"
+        if not skeinless and _has_skein(working_dir):
+            finish += (
+                "Use SKEIN to orient before working. Once the work is tested and committed, "
+                f"tender shard {shard_info['shard_id']} with a summary and confidence, then retire. "
+                "Use ordinary Antigravity auto review for SKEIN commands that need host Python and the local network.\n"
+            )
+        effective_prompt = f"You are working in an isolated SHARD worktree.\n\n{finish}\nYour task:\n{prompt}"
+    if system_prompt:
+        effective_prompt = f"System instructions: {system_prompt}\n\n{effective_prompt}"
+    command = antigravity.argv(binary, resolved_model, tier, effective_prompt, target=target)
+    if contained:
+        command = [*prefix, *antigravity.checked_command(cwd, state, writable, command)]
+    spool["filesystem_boundary"] = (
+        {
+            "kind": "bwrap",
+            "root": "read-only",
+            "writable_paths": writable,
+            "private_agi_state": state.as_posix(),
+            "private_scratch": "/dev/shm",
+        }
+        if contained
+        else {"kind": "none"}
+    )
+    startup_error = _start_spool_process(spool, command, cwd, launch_env)
+    if startup_error:
+        return startup_error
+    _start_spool_monitor(spool_id)
+    return spool_id
+
+
 def _gemini_spin_sync(
     prompt: str,
     working_dir: Optional[str],
@@ -13382,7 +13585,7 @@ def _doctor_harness_check(
     """
     lines = []
     detected = {}
-    for harness in ("claude-code", "codex", "gemini", "kimi"):
+    for harness in HARNESS_COMMANDS:
         command = HARNESS_COMMANDS[harness]
         if harness == "kimi":
             command = _kimi_binary() or command
@@ -13404,7 +13607,7 @@ def _doctor_harness_check(
             "harnesses",
             "fail",
             "no harness CLI found — spindle cannot spawn anything",
-            lines + ["install at least one: claude, codex, gemini, or kimi"],
+            lines + ["install at least one: claude, codex, gemini, kimi, or agy"],
             detected=detected,
             profiles=profiles,
         )
@@ -14857,6 +15060,7 @@ def main():
             "Gemini accepts pro (default), helium (gemini-helium), 4-helium (gemini-4-helium), "
             "carbon/neon/hydrogen/flash/video or argon (existing projects only, billed as Carbon). "
             "Claude, Codex and Gemini also accept full model names. "
+            "Antigravity accepts personal model slugs such as gemini-4-hydrogen-low (default). "
             "Kimi Code 2.x requires a registered subscription model, e.g. k3.1 (K3.1 Pro default), "
             "latest, thinking, code (K2.8 Preview), highspeed or k2.7-code-highspeed. "
             "k3 and k3-256k are retiring."
@@ -14864,7 +15068,7 @@ def main():
     )
     spin_parser.add_argument(
         "--harness",
-        help="Harness to use: claude-code (default), codex, gemini, kimi, or a lodged profile name",
+        help="Harness to use: claude-code (default), codex, gemini, kimi, antigravity, or a lodged profile name",
     )
     spin_parser.add_argument("--timeout", "-t", type=int, help="Kill spool after N seconds")
     spin_parser.add_argument("--skeinless", action="store_true", help="Skip SKEIN context injection for shard agents")
@@ -15172,9 +15376,10 @@ def main():
                 research_target=args.research_target,
                 require_research_target=args.permission in {"research", "research+shard"},
             )
-        elif harness_lower == "kimi":
+        elif harness_lower in {"kimi", "antigravity"}:
             use_shard = args.shard or (args.permission and "shard" in args.permission)
-            result = _kimi_spin_sync(
+            launch = _antigravity_spin_sync if harness_lower == "antigravity" else _kimi_spin_sync
+            result = launch(
                 args.prompt,
                 working_dir,
                 model,

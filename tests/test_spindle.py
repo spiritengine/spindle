@@ -6068,7 +6068,7 @@ class TestSpinHarnesses:
     def test_returns_all_harnesses(self):
         """spin_harnesses should list all four harnesses."""
         result = _get_harnesses()
-        assert set(result.keys()) == {"claude-code", "codex", "gemini", "kimi"}
+        assert set(result.keys()) == {"claude-code", "codex", "gemini", "kimi", "antigravity"}
 
     def test_each_harness_has_required_keys(self):
         """Each harness entry should have models, default_model, and requires."""

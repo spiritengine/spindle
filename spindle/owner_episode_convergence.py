@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import antigravity
 from .namespace_owner import (
     MalformedControlReceipt,
     NamespaceIdentity,
@@ -436,6 +437,8 @@ def _natural_proposal(record: dict, stdout: str, stderr: str, exit_code: int | N
             proposal["error"] = "Codex exited without a completed turn"
         else:
             proposal["status"] = "complete"
+    elif harness == "antigravity":
+        proposal.update(antigravity.natural_result(stdout, stderr, exit_code))
     elif harness == "gemini":
         if stdout.strip():
             try:
@@ -1108,6 +1111,15 @@ def _apply_projection(record: dict, projection: TerminalProjection, captured: Ca
         value.pop("cost", None)
         value.pop("gate_category", None)
         value.pop("pending_background_tasks", None)
+        if record.get("harness") == "antigravity":
+            # An authoritative timeout or stop still wins over the response.
+            # The provider's conversation and token counts remain evidence.
+            facts = antigravity.natural_result(
+                captured.output["stdout"], captured.output["stderr"], projection.exit_code
+            )
+            for key in ("session_id", "cost"):
+                if facts[key] is not None:
+                    value[key] = facts[key]
     value["owner_convergence"] = {
         "format": CONVERGENCE_FORMAT,
         "obligations": _obligations(captured, projection),
