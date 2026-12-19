@@ -43,7 +43,8 @@ MCP server for multi-harness AI agent delegation. Hand a task to an agent (Claud
 - Git (for shard/worktree functionality)
 - `bwrap` (bubblewrap), on Linux, for filesystem-contained shards and every
   non-`full` Kimi launch. Antigravity requires it for readonly, research and all
-  shard launches. Bubblewrap does not exist on macOS: shards there are
+  shard launches, along with `xdg-dbus-proxy`, `gdbus`, and `libseccomp.so.2`
+  for its private credential runtime. Bubblewrap does not exist on macOS: shards there are
   plain git worktrees with no filesystem containment, and `spindle doctor` says
   so. On macOS, treat `shard` / `careful+shard` as conflict isolation, not a
   sandbox.
@@ -144,7 +145,7 @@ spindle doctor [--smoke] [--json] [--port N]
 spindle status [--port N]
 ```
 
-`spindle spin` takes the same harness names as the `spin` tool: the four
+`spindle spin` takes the same harness names as the `spin` tool: the five
 built-ins plus any lodged profile. An unknown name is an error, not a silent
 fallback to Claude Code.
 
@@ -598,13 +599,15 @@ Spindle supports multiple AI agent harnesses, allowing you to choose the best to
 **Google Antigravity CLI** uses the official `agy` with personal Google sign-in.
 
 - Use `harness="antigravity"` or `spindle spin --harness antigravity`.
-  The default model is `gemini-4-hydrogen-low`. Full catalog slugs such as
+  The default model is `gemini-4-hydrogen-low` and `helium` selects
+  `gemini-helium-low`. Full catalog slugs such as
   `gemini-4-neon-high` keep their effort suffix.
 - Spindle starts the embedded CLI with AI credit overages disabled. Each spool
   records agy's conversation ID and any reported usage. Use a fresh spin or
   `spool_retry` for another run.
 - `careful` uses Google's auto review. `readonly`, `research` and shards
-  require the Spindle filesystem boundary. See [Antigravity permissions and runtime](docs/MULTI_HARNESS_GUIDE.md#antigravity-permissions-and-runtime).
+  require the Spindle filesystem boundary and a filtered connection to the
+  signed-in account's login keyring. See [Antigravity permissions and runtime](docs/MULTI_HARNESS_GUIDE.md#antigravity-permissions-and-runtime).
 
 The December 18, 2026 audit found no change to Claude's rolling aliases.
 The CLI resolves `sonnet` (default), `opus` and `haiku` to 5.5 and `fable` to 5.2

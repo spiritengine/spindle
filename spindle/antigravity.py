@@ -7,12 +7,13 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 DEFAULT_MODEL = "gemini-4-hydrogen-low"
 MODEL_ALIASES = {
     "hydrogen": DEFAULT_MODEL,
-    "helium": "gemini-helium",
+    "helium": "gemini-helium-low",
     "neon": "gemini-4-neon-low",
     "carbon": "gemini-4-carbon-low",
 }
@@ -108,10 +109,19 @@ def _overlap(first: Path, second: Path) -> bool:
 
 
 def _check_writable(path: Path, protected: list[Path]) -> None:
-    if not path.is_absolute() or path.resolve() != path:
+    try:
+        canonical = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Cannot resolve Antigravity writable path {path}: {exc}") from exc
+    if not path.is_absolute() or canonical != path:
         raise ValueError(f"Antigravity writable path must be absolute and must not traverse symlinks: {path}")
     if path in {Path("/"), Path("/tmp"), Path("/var/tmp")} or any(_overlap(path, root) for root in protected):
         raise ValueError(f"Antigravity writable path overlaps a protected location: {path}")
+
+
+def validate_target(target: dict | None) -> None:
+    if target and target["type"] in {"file", "dir"}:
+        _check_writable(Path(target["path"]), [Path("/dev"), Path("/proc"), Path("/run"), Path("/sys")])
 
 
 def containment(
@@ -121,6 +131,9 @@ def containment(
     writable: list[Path],
     protected: list[Path],
     target: dict | None,
+    *,
+    binary: str | None = None,
+    workspace: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Build the strict Spindle wrapper, with an invocation-local agy data root."""
     # Refuse layouts where masking the CLI root would also change the actual cwd.
@@ -175,47 +188,46 @@ def containment(
         "--proc",
         "/proc",
         "--tmpfs",
-        "/dev/shm",
+        "/tmp",
+        "--tmpfs",
+        "/run",
         "--setenv",
         "TMPDIR",
-        "/dev/shm",
+        "/tmp",
         "--tmpfs",
         str(state),
     ]
+    runtime = Path("/run")
+    resolver = Path("/etc/resolv.conf").resolve()
+    if resolver.is_relative_to(runtime):
+        if not resolver.is_file():
+            raise ValueError(f"Antigravity cannot restore the resolver from {resolver}")
+        command.extend(["--ro-bind", str(resolver), str(resolver)])
+    # An explicit working directory or installation can live below host /tmp.
+    # The rest of host /tmp stays hidden. The child also cannot open Unix sockets.
+    for source in dict.fromkeys((workspace, cwd, binary)):
+        if source and Path(source).is_relative_to("/tmp"):
+            if source == "/tmp":
+                raise ValueError("Antigravity cannot expose all of host /tmp as a workspace")
+            command.extend(["--ro-bind", source, source])
     for path in paths:
         command.extend(["--bind", str(path), str(path)])
     command.extend(["--chdir", cwd, "--"])
     return command, list(map(str, paths))
 
 
-# Check the mounted filesystem's kernel flags and try a fresh user/mount/network
-# namespace inside the exact launch wrapper. agy has no standalone terminal
-# sandbox command, so this validates its Linux prerequisites without inference.
-_MOUNT_CHECK = """
-import os
-import sys
-
-configuration, *command = sys.argv[1:]
-import json
-cwd, state, writable = json.loads(configuration)
-if os.getcwd() != cwd:
-    sys.exit("working directory changed")
-def readonly(path):
-    return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
-if not readonly("/") or not readonly("/tmp"):
-    sys.exit("host root or /tmp is writable")
-if not any(os.path.commonpath((cwd, path)) == path for path in writable) and not readonly(cwd):
-    sys.exit("protected working directory is writable")
-for path in (state, "/dev/shm", *writable):
-    if readonly(path) or not os.access(path, os.W_OK):
-        sys.exit(f"write mount is unavailable: {path}")
-if command:
-    os.execv(command[0], command)
-"""
-
-
-def checked_command(cwd: str, state: Path, writable: list[str], command: list[str]) -> list[str]:
-    return [sys.executable, "-I", "-B", "-c", _MOUNT_CHECK, json.dumps([cwd, str(state), writable]), *command]
+def runtime_command(
+    prefix: list[str],
+    binary: str,
+    cwd: str,
+    state: Path,
+    writable: list[str],
+    terminal_sandbox: bool,
+    command: list[str],
+) -> list[str]:
+    runtime = Path(__file__).resolve().with_name("antigravity_runtime.py")
+    config = json.dumps([prefix, binary, cwd, str(state), writable, terminal_sandbox])
+    return [sys.executable, "-I", "-B", str(runtime), "outside", config, *command]
 
 
 def _probe(command: list[str], cwd: str, env: dict[str, str], label: str) -> subprocess.CompletedProcess:
@@ -226,29 +238,17 @@ def _probe(command: list[str], cwd: str, env: dict[str, str], label: str) -> sub
 
 
 def startup_probe(
-    prefix: list[str],
     binary: str,
     cwd: str,
     env: dict[str, str],
-    state: Path,
-    writable: list[str],
     terminal_sandbox: bool,
 ) -> None:
-    if prefix:
-        result = _probe(
-            [*prefix, *checked_command(cwd, state, writable, [])],
-            cwd,
-            env,
-            "filesystem containment",
-        )
-        if result.returncode != 0:
-            raise ValueError(f"Antigravity filesystem containment could not start: {result.stderr.strip()[:500]}")
     if terminal_sandbox:
         unshare = shutil.which("unshare", path=os.defpath)
         if not unshare:
             raise ValueError("Antigravity auto mode needs the Linux unshare command for its startup probe")
         result = _probe(
-            [*prefix, unshare, "--user", "--map-root-user", "--mount", "--net", "--", "/bin/true"],
+            [unshare, "--user", "--map-root-user", "--mount", "--net", "--", "/bin/true"],
             cwd,
             env,
             "terminal sandbox",
@@ -258,7 +258,6 @@ def startup_probe(
 
     result = _probe(
         [
-            *prefix,
             binary,
             "--no-server",
             "--log-file",
@@ -281,6 +280,14 @@ def startup_probe(
 
 
 _USAGE_FIELDS = ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens")
+
+
+def _valid_usage(usage: object) -> dict[str, int]:
+    if not isinstance(usage, dict):
+        return {}
+    return {field: usage[field] for field in _USAGE_FIELDS if type(usage.get(field)) is int and usage[field] >= 0}
+
+
 _HEADLESS_DENIAL = re.compile(
     r'^jetski: no output produced — a tool required the "[^"\n]+" permission that headless mode '
     r"cannot prompt for, so it was auto-denied\.",
@@ -308,6 +315,7 @@ def natural_result(stdout: str, stderr: str, exit_code: int | None) -> dict:
     """Classify the final agy result, preserving provider usage on failures."""
     final = {}
     init_id = None
+    usage_by_step = {}
     malformed = False
     denied = bool(_HEADLESS_DENIAL.search(stderr))
     for line in stdout.splitlines():
@@ -326,6 +334,19 @@ def natural_result(stdout: str, stderr: str, exit_code: int | None) -> dict:
             init_id = event.get("conversation_id")
         elif kind == "step_update":
             denied |= _tool_denial(event)
+            step = event.get("step_update")
+            if (
+                isinstance(step, dict)
+                and step.get("state") == "DONE"
+                and step.get("step_type") == "agent_response"
+                and type(step.get("step_index")) is int
+                and step["step_index"] >= 0
+            ):
+                usage = _valid_usage(step.get("usage"))
+                if usage:
+                    key = (step.get("conversation_id"), step["step_index"])
+                    if isinstance(key[0], str) and key[0]:
+                        usage_by_step.setdefault(key, {}).update(usage)
         elif kind == "result":
             payload = event.get("result")
             if isinstance(payload, dict) and payload:
@@ -333,16 +354,16 @@ def natural_result(stdout: str, stderr: str, exit_code: int | None) -> dict:
             else:
                 malformed = True
 
-    usage = final.get("usage")
-    cost = None
-    if isinstance(usage, dict):
-        cost = {
-            field: usage[field] for field in _USAGE_FIELDS if type(usage.get(field)) is int and usage[field] >= 0
-        } or None
     final_id = final.get("conversation_id")
     session_id = final_id if isinstance(final_id, str) and final_id.strip() else init_id
     if not isinstance(session_id, str) or not session_id.strip():
         session_id = None
+    totals: Counter[str] = Counter()
+    for (conversation_id, _), usage in usage_by_step.items():
+        if conversation_id == session_id:
+            totals.update(usage)
+    # The provider's final fields take precedence over the completed step totals.
+    cost = {**totals, **_valid_usage(final.get("usage"))} or None
     response = final.get("response")
     response = response if isinstance(response, str) and response.strip() else None
     status = final.get("status")

@@ -454,24 +454,39 @@ Use `agy models` to check the account's model catalog. [CLI reference](https://a
   the Git paths needed for commits. `research+shard` grants only its research
   output and private runtime writes. Spindle tests Bubblewrap and the Linux
   namespace prerequisites in the launch context before running agy.
-- `full` passes `--dangerously-skip-permissions` and disables agy's terminal
-  sandbox. With shard intent, the outer worktree boundary still applies.
+- `full` without a shard passes `--dangerously-skip-permissions` and disables
+  agy's terminal sandbox. A `full` request with shard intent uses auto mode,
+  agy's terminal sandbox and the outer worktree boundary.
 
 Contained workers get a private tmpfs at the Antigravity CLI data directory
-and scratch space at `$TMPDIR` (`/dev/shm`). The runtime can write there while
-the interactive settings and history on disk stay outside those mounts.
-The worker can still read host files and reach host services over the shared
-network and local sockets, including the desktop keyring when the worker
-account can access it. The filesystem mounts constrain direct writes by the
-worker. Trust the task, working directory, writable target and configured
-services with the access you give the worker. [Google's auto mode](https://antigravity.google/docs/cli/modes/)
+and private `/tmp` and `/run`. The shared IP network and resolver still work,
+including loopback access for SKEIN. A syscall filter blocks new Unix sockets,
+including Linux abstract sockets. The supplied D-Bus address reaches a
+short-lived, authenticated loopback relay and an `xdg-dbus-proxy` socket
+mounted in private `/run`. The filter permits Secret Service session and lookup
+methods and limits secret reads and updates to agy's existing Google OAuth
+item in the login collection. This requires an existing unlocked login
+keyring, `gdbus` and `libseccomp.so.2`. Spindle checks the official CLI's login
+status before executing the model command. A failed check fails the launch.
+
+Spindle checks each writable bind in the mounted namespace before executing
+agy. Files must have one hard link. A directory containing a multiply linked
+file, a special file or a nested mount is refused. The worker cannot create
+hard links across the mount boundary. Keep host-side changes that could
+introduce new aliases out of active grants.
+
+Antigravity launches require a store supervisor that advertises support for
+Antigravity result convergence. The launch is refused before reservation if
+the occupied store is using an older supervisor.
 
 Spindle captures agy's stream and requires a successful final response and a
 clean process exit. Explicit tool permission refusals fail the spool even on
 exit 0. Spindle stores the conversation ID as `session_id` and copies the
 reported `input_tokens`, `output_tokens`, `thinking_tokens`,
 `cache_read_tokens` and `total_tokens` into `cost`, including failed runs
-when the counts are available. Inspect captured events with `spindle reap`.
+when the counts are available. If an interrupted run has no final usage,
+Spindle totals the usage from completed assistant steps already captured.
+Inspect captured events with `spindle reap`.
 Contained history is disposable, so Spindle rejects Antigravity respins.
 [Headless output](https://antigravity.google/docs/cli/headless/)
 

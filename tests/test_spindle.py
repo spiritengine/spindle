@@ -6066,7 +6066,7 @@ class TestSpinHarnesses:
     """Test the spin_harnesses discovery tool."""
 
     def test_returns_all_harnesses(self):
-        """spin_harnesses should list all four harnesses."""
+        """spin_harnesses should list all five harnesses."""
         result = _get_harnesses()
         assert set(result.keys()) == {"claude-code", "codex", "gemini", "kimi", "antigravity"}
 
@@ -13957,6 +13957,13 @@ class TestDoctorStorage:
 
 
 class TestDoctorHarnesses:
+    def test_reports_all_five_detected_harnesses(self, monkeypatch):
+        monkeypatch.setattr(spindle, "_probe_command", lambda cmd: (f"/bin/{cmd}", "1.0"))
+        monkeypatch.setattr(spindle, "_discover_profiles", lambda: {})
+        result = spindle._doctor_harness_check()
+        assert result["detail"].startswith("5 of 5 harness CLIs detected:")
+        assert set(result["data"]["detected"]) == spindle.BUILTIN_HARNESSES
+
     def test_no_harness_is_a_failure(self, monkeypatch):
         monkeypatch.setattr(spindle, "_probe_command", lambda cmd, timeout=5.0: (None, None))
         monkeypatch.setattr(spindle, "_discover_profiles", lambda: {})

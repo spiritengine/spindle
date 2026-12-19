@@ -481,12 +481,14 @@ SPOOL_SCHEMA_VERSION = 1
 SUPPORTED_SUPERVISOR_PROTOCOL_RANGE = (SUPERVISOR_PROTOCOL_VERSION, SUPERVISOR_PROTOCOL_VERSION)
 READABLE_SPOOL_SCHEMAS = (SPOOL_SCHEMA_VERSION,)
 WRITABLE_SPOOL_SCHEMA = SPOOL_SCHEMA_VERSION
-SUPERVISOR_CAPABILITIES = (
+_BASE_SUPERVISOR_CAPABILITIES = (
     "supervisor-compatibility-ranges",
     "owner-episode-v1",
     "owner-convergence-v1",
 )
-REQUIRED_SUPERVISOR_CAPABILITIES = frozenset(SUPERVISOR_CAPABILITIES)
+_ANTIGRAVITY_SUPERVISOR_CAPABILITY = "antigravity-owner-convergence-v1"
+SUPERVISOR_CAPABILITIES = (*_BASE_SUPERVISOR_CAPABILITIES, _ANTIGRAVITY_SUPERVISOR_CAPABILITY)
+REQUIRED_SUPERVISOR_CAPABILITIES = frozenset(_BASE_SUPERVISOR_CAPABILITIES)
 SUPERVISOR_POLL_INTERVAL = float(os.environ.get("SPINDLE_SUPERVISOR_POLL_INTERVAL", "0.5"))
 SUPERVISOR_IDLE_GRACE = float(os.environ.get("SPINDLE_SUPERVISOR_IDLE_GRACE", "5"))
 
@@ -2146,9 +2148,13 @@ def _parse_supervisor_negotiation(record: dict) -> tuple[Optional[dict], Optiona
     }, None
 
 
-def _supervisor_compatibility_error(record: Optional[dict]) -> Optional[str]:
+def _supervisor_compatibility_error(record: Optional[dict], *, harness: Optional[str] = None) -> Optional[str]:
     if not record:
         return "active store supervisor did not publish its compatibility record"
+
+    required = REQUIRED_SUPERVISOR_CAPABILITIES
+    if harness == "antigravity":
+        required |= {_ANTIGRAVITY_SUPERVISOR_CAPABILITY}
 
     negotiation_fields = _SUPERVISOR_NEGOTIATION_FIELDS.intersection(record)
     if not negotiation_fields:
@@ -2171,7 +2177,7 @@ def _supervisor_compatibility_error(record: Optional[dict]) -> Optional[str]:
         return (
             "active store supervisor capabilities are incompatible "
             f"({_compatibility_owner(record)}; owner_capabilities=[] "
-            f"launcher_requires_capabilities={sorted(REQUIRED_SUPERVISOR_CAPABILITIES)})"
+            f"launcher_requires_capabilities={sorted(required)})"
         )
 
     if negotiation_fields != _SUPERVISOR_NEGOTIATION_FIELDS:
@@ -2191,7 +2197,7 @@ def _supervisor_compatibility_error(record: Optional[dict]) -> Optional[str]:
     protocol_compatible = max(owner_min, launcher_min) <= min(owner_max, launcher_max)
     owner_readable = negotiation["readable_schemas"]
     owner_writable = negotiation["writable_schema"]
-    missing_capabilities = REQUIRED_SUPERVISOR_CAPABILITIES - negotiation["capabilities"]
+    missing_capabilities = required - negotiation["capabilities"]
     launcher_can_write = WRITABLE_SPOOL_SCHEMA in owner_readable
     launcher_can_read = owner_writable in READABLE_SPOOL_SCHEMAS
 
@@ -2214,7 +2220,7 @@ def _supervisor_compatibility_error(record: Optional[dict]) -> Optional[str]:
     if missing_capabilities:
         problems.append(
             f"owner_capabilities={sorted(negotiation['capabilities'])} "
-            f"launcher_requires_capabilities={sorted(REQUIRED_SUPERVISOR_CAPABILITIES)}"
+            f"launcher_requires_capabilities={sorted(required)}"
         )
     if problems:
         return (
@@ -2300,7 +2306,7 @@ def _store_supervision_required() -> bool:
     return False
 
 
-def _ensure_store_supervisor_locked() -> tuple[bool, Optional[str]]:
+def _ensure_store_supervisor_locked(*, harness: Optional[str] = None) -> tuple[bool, Optional[str]]:
     """Find a compatible owner or start one. Caller holds the control lock."""
     SPINDLE_DIR.mkdir(parents=True, exist_ok=True)
     lock_fd = os.open(_supervisor_lifetime_lock_path(), os.O_CREAT | os.O_RDWR)
@@ -2308,7 +2314,7 @@ def _ensure_store_supervisor_locked() -> tuple[bool, Optional[str]]:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            error = _supervisor_compatibility_error(_read_supervisor_record())
+            error = _supervisor_compatibility_error(_read_supervisor_record(), harness=harness)
             return (error is None, f"Error: {error}" if error else None)
 
         try:
@@ -3223,7 +3229,10 @@ def _try_reserve_slot_and_create(
     # Idle retirement takes the same lock and rescans before exiting, so it
     # cannot miss a reservation that a launcher is about to publish.
     with _supervisor_control_lock():
-        compatible, error = _ensure_store_supervisor_locked()
+        if (reservation_metadata or {}).get("harness") == "antigravity":
+            compatible, error = _ensure_store_supervisor_locked(harness="antigravity")
+        else:
+            compatible, error = _ensure_store_supervisor_locked()
         if not compatible:
             return False, error
         with _concurrency_lock():
@@ -6636,9 +6645,9 @@ async def spin(
                     skein post works. A careful codex spool cannot commit (.git stays
                     read-only); a shard spool is refused if codex's sandbox cannot
                     start inside the wrapper.
-                    Antigravity uses Google's auto review for careful and research.
-                    Its outer filesystem boundary applies to readonly, research
-                    and shards. Full skips native approval and terminal sandboxing.
+                    Antigravity uses Google's auto review and terminal sandbox
+                    for every mode except full without a shard. Readonly,
+                    research and shards also use the outer filesystem boundary.
         research_target: Required for permission="research" or "research+shard".
                          Accepted forms: site:<id>, file:<absolute-path>, dir:<absolute-path>.
         shard: Run in isolated git worktree (SKEIN-aware with graceful fallback)
@@ -12087,7 +12096,6 @@ def _antigravity_spin_sync(
     """Run the official agy CLI through Spindle's normal logical owner."""
     if not working_dir or not Path(working_dir).is_dir():
         return "Error: Antigravity working_dir must be an existing directory."
-    working_dir = str(Path(working_dir).resolve())
     permission = permission or "careful"
     shard = shard or _permission_implies_shard(permission)
     conflict = _readonly_shard_conflict_error(permission, shard)
@@ -12102,32 +12110,33 @@ def _antigravity_spin_sync(
 
     # The service installation selects executables and the Google account.
     # An individual spin's environment cannot select another HOME or PATH.
-    home = Path.home().resolve()
-    state = home / ".gemini" / "antigravity-cli"
     caller_env = {key: value for key, value in (env or {}).items() if key.startswith("SKEIN_")}
-    launch_env = antigravity.child_env(_process_env(caller_env), home)
-    launch_env["PATH"] = os.environ.get("PATH", os.defpath)
-    binary = shutil.which(HARNESS_COMMANDS["antigravity"], path=launch_env["PATH"])
-    if not binary:
-        return "Error: Google Antigravity CLI 'agy' was not found on PATH."
-    binary = str(Path(binary).resolve())
     contained = shard or tier in {"readonly", "research"}
-    bwrap = shutil.which("bwrap") if contained else None
-    if contained and not bwrap:
-        return "Error: Antigravity readonly, research and shard launches require bubblewrap."
-    if bwrap:
-        bwrap = str(Path(bwrap).resolve())
-
     try:
+        working_dir = str(Path(working_dir).resolve(strict=True))
+        home = Path.home().resolve()
+        state = home / ".gemini" / "antigravity-cli"
+        launch_env = antigravity.child_env(_process_env(caller_env), home)
+        launch_env["PATH"] = os.environ.get("PATH", os.defpath)
+        binary = shutil.which(HARNESS_COMMANDS["antigravity"], path=launch_env["PATH"])
+        if not binary:
+            return "Error: Google Antigravity CLI 'agy' was not found on PATH."
+        binary = str(Path(binary).resolve())
+        bwrap = shutil.which("bwrap") if contained else None
+        if contained and not bwrap:
+            return "Error: Antigravity readonly, research and shard launches require bubblewrap."
+        if bwrap:
+            bwrap = str(Path(bwrap).resolve())
         resolved_model = antigravity.model_slug(model)
         target = (
             _validate_research_target(research_target, working_dir)
             if tier == "research" or require_research_target
             else None
         )
+        antigravity.validate_target(target)
         if not contained:
             antigravity.check_interactive_provider(state)
-    except (OSError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         return f"Error: {exc}"
 
     base_branch = base_branch or _detect_default_branch(working_dir)
@@ -12166,28 +12175,46 @@ def _antigravity_spin_sync(
     if not success:
         return error
 
-    cwd = working_dir
-    shard_info = _detect_existing_shard(cwd) if shard else None
-    shard_created = False
-    if shard and not shard_info:
-        shard_info, shard_error = _spawn_shard(spool_id, cwd, base_branch=base_branch)
-        if not shard_info:
-            error = f"Failed to create SHARD worktree. {shard_error or 'Check git repo status.'}"
-            _record_pre_spawn_failure(spool_id, error)
-            return f"Error: {error}"
-        shard_created = True
-        cwd = str(Path(shard_info["worktree_path"]).resolve())
-
-    spool.update(
-        execution_cwd=cwd,
-        shard=shard_info,
-        shard_created_by_spool=shard_created,
-        shard_source_dir=working_dir if shard_created else None,
-    )
-
-    prefix = []
-    writable = []
     try:
+        cwd = working_dir
+        shard_info = _detect_existing_shard(cwd) if shard else None
+        if shard and not shard_info:
+            shard_info, shard_error = _spawn_shard(spool_id, cwd, base_branch=base_branch)
+            if not shard_info:
+                raise ValueError(f"Failed to create SHARD worktree. {shard_error or 'Check git repo status.'}")
+            spool.update(shard=shard_info, shard_created_by_spool=True, shard_source_dir=working_dir)
+            cwd = str(Path(shard_info["worktree_path"]).resolve(strict=True))
+        else:
+            spool.update(shard=shard_info, shard_created_by_spool=False, shard_source_dir=None)
+        spool["execution_cwd"] = cwd
+
+        effective_prompt = prompt
+        if target:
+            note = None
+            if target["type"] == "site":
+                note = (
+                    "SKEIN needs the host Python installation and the local network. "
+                    "A plain skein invocation inside the terminal sandbox can fail with ModuleNotFoundError. "
+                    "Ask Antigravity auto mode to assess the SKEIN command for execution outside the "
+                    "terminal sandbox through its ordinary review. The outer filesystem boundary still applies."
+                )
+            elif target["type"] == "file":
+                note = "Write the report in place. Its parent directory is read-only."
+            effective_prompt = _research_target_preamble(target, sandbox_note=note) + prompt
+        elif shard_info:
+            finish = "After completing work, commit it with git add -A and git commit.\n"
+            if not skeinless and _has_skein(working_dir):
+                finish += (
+                    "Use SKEIN to orient before working. Once the work is tested and committed, "
+                    f"tender shard {shard_info['shard_id']} with a summary and confidence, then retire. "
+                    "Use ordinary Antigravity auto review for SKEIN commands that need host Python and the local network.\n"
+                )
+            effective_prompt = f"You are working in an isolated SHARD worktree.\n\n{finish}\nYour task:\n{prompt}"
+        if system_prompt:
+            effective_prompt = f"System instructions: {system_prompt}\n\n{effective_prompt}"
+        # Full without a shard stays broad. Shard launches preserve auto mode and its terminal sandbox.
+        worker_tier = "careful" if tier == "full" and shard else tier
+        command = antigravity.argv(binary, resolved_model, worker_tier, effective_prompt, target=target)
         if bwrap:
             grants = []
             if shard_info and tier != "research":
@@ -12198,54 +12225,38 @@ def _antigravity_spin_sync(
                 cwd,
                 state,
                 grants,
-                [home / ".gemini", home / ".config", Path(binary), Path(bwrap), SPINDLE_DIR.resolve()],
+                [
+                    home / ".gemini",
+                    home / ".config",
+                    Path(binary),
+                    Path(bwrap),
+                    Path(sys.executable).resolve(),
+                    Path(antigravity.__file__).resolve().parent,
+                    SPINDLE_DIR.resolve(),
+                ],
                 target,
+                binary=binary,
+                workspace=working_dir,
             )
-        antigravity.startup_probe(prefix, binary, cwd, launch_env, state, writable, tier != "full")
-    except (OSError, ValueError) as exc:
-        _record_pre_spawn_failure(spool_id, str(exc), spool)
-        return f"Error: {exc}"
-
-    effective_prompt = prompt
-    if target:
-        note = None
-        if target["type"] == "site":
-            note = (
-                "SKEIN needs the host Python installation and the local network. "
-                "A plain skein invocation inside the terminal sandbox can fail with ModuleNotFoundError. "
-                "Ask Antigravity auto mode to assess the SKEIN command for execution outside the "
-                "terminal sandbox through its ordinary review. The outer filesystem boundary still applies."
-            )
-        elif target["type"] == "file":
-            note = "Write the report in place. Its parent directory is read-only."
-        effective_prompt = _research_target_preamble(target, sandbox_note=note) + prompt
-    elif shard_info:
-        finish = "After completing work, commit it with git add -A and git commit.\n"
-        if not skeinless and _has_skein(working_dir):
-            finish += (
-                "Use SKEIN to orient before working. Once the work is tested and committed, "
-                f"tender shard {shard_info['shard_id']} with a summary and confidence, then retire. "
-                "Use ordinary Antigravity auto review for SKEIN commands that need host Python and the local network.\n"
-            )
-        effective_prompt = f"You are working in an isolated SHARD worktree.\n\n{finish}\nYour task:\n{prompt}"
-    if system_prompt:
-        effective_prompt = f"System instructions: {system_prompt}\n\n{effective_prompt}"
-    command = antigravity.argv(binary, resolved_model, tier, effective_prompt, target=target)
-    if contained:
-        command = [*prefix, *antigravity.checked_command(cwd, state, writable, command)]
-    spool["filesystem_boundary"] = (
-        {
-            "kind": "bwrap",
-            "root": "read-only",
-            "writable_paths": writable,
-            "private_agi_state": state.as_posix(),
-            "private_scratch": "/dev/shm",
-        }
-        if contained
-        else {"kind": "none"}
-    )
-    startup_error = _start_spool_process(spool, command, cwd, launch_env)
+            command = antigravity.runtime_command(prefix, binary, cwd, state, writable, True, command)
+            spool["filesystem_boundary"] = {
+                "kind": "bwrap",
+                "root": "read-only",
+                "writable_paths": writable,
+                "private_agi_state": state.as_posix(),
+                "private_scratch": "/tmp",
+                "private_run": True,
+            }
+        else:
+            antigravity.startup_probe(binary, cwd, launch_env, worker_tier != "full")
+            spool["filesystem_boundary"] = {"kind": "none"}
+        startup_error = _start_spool_process(spool, command, cwd, launch_env)
+    except Exception as exc:
+        startup_error = f"Error: {exc}"
     if startup_error:
+        current = _read_spool(spool_id)
+        if current and current.get("owner_episode", {}).get("phase") == "reserved":
+            _record_pre_spawn_failure(spool_id, startup_error.removeprefix("Error: "), spool, expected_record=current)
         return startup_error
     _start_spool_monitor(spool_id)
     return spool_id
@@ -13642,7 +13653,7 @@ def _doctor_harness_check(
     return _doctor_result(
         "harnesses",
         status,
-        f"{len(detected)} of 4 harness CLIs detected: {', '.join(sorted(detected))}",
+        f"{len(detected)} of {len(HARNESS_COMMANDS)} harness CLIs detected: {', '.join(sorted(detected))}",
         lines,
         detected=detected,
         profiles=profiles,

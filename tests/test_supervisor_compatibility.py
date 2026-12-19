@@ -58,6 +58,7 @@ def test_current_identity_is_truthful_and_rejected_by_pre_bridge_reader():
         "supervisor-compatibility-ranges",
         "owner-episode-v1",
         "owner-convergence-v1",
+        "antigravity-owner-convergence-v1",
     ]
     assert not _pre_bridge_reader_accepts(record)
     assert spindle._supervisor_compatibility_error(record) is None
