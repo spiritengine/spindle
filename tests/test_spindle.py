@@ -4220,6 +4220,8 @@ class TestGeminiHarness:
 
     def test_gemini_model_aliases(self):
         """Model aliases should resolve to full model names."""
+        assert GEMINI_MODEL_ALIASES["helium"] == "gemini-helium"
+        assert GEMINI_MODEL_ALIASES["4-helium"] == "gemini-4-helium"
         assert GEMINI_MODEL_ALIASES["flash"] == "gemini-3.8-flash"
         assert GEMINI_MODEL_ALIASES["video"] == "gemini-3.8-flash"
         assert GEMINI_MODEL_ALIASES["pro"] == "gemini-3.1-pro-preview"
@@ -4237,8 +4239,15 @@ class TestGeminiHarness:
             ("video", "gemini-3.8-flash"),
             ("flash", "gemini-3.8-flash"),
             ("2.5-pro", "gemini-2.5-pro"),
+            ("2.5-flash", "gemini-2.5-flash"),
+            ("3.5-flash", "gemini-3.5-flash"),
+            ("3.7-flash", "gemini-3.7-flash"),
             ("3.1-pro", "gemini-3.1-pro-preview"),
             ("flash-lite", "gemini-3.5-flash-lite"),
+            ("helium", "gemini-helium"),
+            ("4-helium", "gemini-4-helium"),
+            ("gemini-helium", "gemini-helium"),
+            ("gemini-4-helium", "gemini-4-helium"),
             *[
                 (alias, f"gemini-4-{element}")
                 for element in ("carbon", "neon", "hydrogen", "argon")
@@ -6149,7 +6158,10 @@ class TestSpinHarnesses:
 
     def test_codex_advertises_current_astra_and_sol_default(self):
         result = _get_harnesses()["codex"]
-        assert result["models"]["astra"] == "gpt-6.2-astra"
+        for alias in ("astra", "6.3", "6.3-astra"):
+            assert result["models"][alias] == "gpt-6.3-astra"
+        for alias in ("6.2", "6.2-astra"):
+            assert result["models"][alias] == "gpt-6.2-astra"
         assert result["default_model"] == "gpt-6.2-sol"
 
     def test_codex_advertises_2026_09_catalog_additions(self):
@@ -6164,14 +6176,17 @@ class TestSpinHarnesses:
 
     def test_codex_removes_only_confirmed_retired_aliases(self):
         models = _get_harnesses()["codex"]["models"]
-        for alias in ("5.1-codex-max", "5.1-codex-mini", "codex-mini", "4.1-nano"):
+        for alias in ("5.1-codex-max", "5.1-codex-mini", "codex-mini", "4.1-nano", "5", "5-mini"):
             assert alias not in models
-        for target in ("gpt-5.1-codex-max", "gpt-5.1-codex-mini", "gpt-4.1-nano"):
+        for target in ("gpt-5.1-codex-max", "gpt-5.1-codex-mini", "gpt-4.1-nano", "gpt-5", "gpt-5-mini"):
             assert target not in models.values()
-        for alias in ("5.5", "5.5-pro", "5.3-codex", "5.4-nano", "5.1"):
+        for alias in ("5.5", "5.5-pro", "5.3-codex", "5.4-nano", "5.1", "4.1", "4.1-mini"):
             assert models[alias] == f"gpt-{alias}"
         for invented in ("6.1", "6.1-astra", "6.2-terra", "6.1-luna", "6.2-luna"):
             assert invented not in models
+        for tier in ("sol", "terra", "luna"):
+            assert f"6.3-{tier}" not in models
+            assert f"gpt-6.3-{tier}" not in models.values()
         assert models == spindle.CODEX_MODEL_ALIASES
 
     def test_unknown_harness_returns_error(self):
@@ -8842,7 +8857,13 @@ class TestCodexSandboxEnforcement:
             ("sol", "gpt-6.2-sol"),
             ("codex", "gpt-6.2-sol"),
             ("6.2-sol", "gpt-6.2-sol"),
-            ("astra", "gpt-6.2-astra"),
+            ("astra", "gpt-6.3-astra"),
+            ("6.3", "gpt-6.3-astra"),
+            ("6.3-astra", "gpt-6.3-astra"),
+            ("gpt-6.3-astra", "gpt-6.3-astra"),
+            ("gpt-5", "gpt-5"),
+            ("gpt-5-mini", "gpt-5-mini"),
+            ("gpt-future-model", "gpt-future-model"),
             ("6.2", "gpt-6.2-astra"),
             ("6.2-astra", "gpt-6.2-astra"),
             ("6.1-sol", "gpt-6.1-sol"),

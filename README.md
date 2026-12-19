@@ -571,19 +571,21 @@ Spindle supports multiple AI agent harnesses, allowing you to choose the best to
 **Codex CLI** - OpenAI models via `codex` CLI
 - Good for quick edits, simple tasks, prototyping
 - Requires ChatGPT Plus/Pro/Enterprise
-- Models include `"astra"` (`gpt-6.2-astra`), `"sol"` (`gpt-6.2-sol`, default), `"terra"` (`gpt-6.1-terra`, Codex >=0.159.0), `"luna"` (`gpt-6-luna`), `"reserve"` (`gpt-reserve`, fast/affordable coding tier), or any full model name
+- The default, `sol` and `codex` select `gpt-6.2-sol`. The rolling `astra` alias now selects `gpt-6.3-astra`. On a fresh spin, pin that release with `6.3` or `6.3-astra`, or the previous one with `6.2` or `6.2-astra`.
+- Other choices include `terra` (`gpt-6.1-terra`, Codex >=0.159.0), `luna` (`gpt-6-luna`), `reserve` (`gpt-reserve`), or a full model name.
 - Use `harness="codex"`
 
 **Gemini CLI** - Google's Gemini models via `gemini` CLI
 - Full agent with tool use, file access, multi-step reasoning
 - Generous free tier (1000 req/day with Google account)
-- Models: `"carbon"`, `"neon"`, `"hydrogen"`, `"argon"` (Gemini 4; also `4-` aliases), `"flash"`/`"video"` (3.8 Flash), `"pro"` (3.1 Pro Preview, default), `"flash-lite"` (3.5 Flash-Lite), or any full model name
+- `pro` selects 3.1 Pro Preview (default), `flash` and `video` select 3.8 Flash, and `flash-lite` selects 3.5 Flash-Lite.
+- `helium` requests `gemini-helium`. Use `4-helium` for the separately listed `gemini-4-helium`. Gemini also accepts `carbon`, `neon`, `hydrogen`, their `4-` forms and full model names. Google redirects `argon` and `4-argon` to Carbon at Carbon rates for existing projects only.
 - Native video: put `@clip.mp4` in the prompt and set `working_dir` to its directory. Verified with Gemini CLI 0.39.1; local files are limited to 20 MiB. See [video setup and limits](docs/GEMINI_VIDEO.md).
 - Use `harness="gemini"`
 
 **Kimi Code CLI 2.x** — Kimi Pro subscription via `managed:kimi-code`
 - The default, `latest`, `thinking`, `k3.1`, and `k3.1-pro` select `kimi-code/k3.1-pro` (K3.1 Pro). `code` selects K2.8 Preview because the subscription lacks standard K2.7 Code.
-- Also: `k3`, `k3-256k`, `highspeed` / `k3.1-pro-highspeed`, and `k2.7-code-highspeed` (an unversioned provider ID). `k2.6`, `k2.7`, and `k2.7-code` fail explicitly; they are not aliases for a different model.
+- `highspeed` and `k3.1-pro-highspeed` select K3.1 Pro Highspeed. `k2.7-code-highspeed` uses an unversioned provider ID. `k3` and `k3-256k` are retiring. Spindle keeps both pins pending confirmation of the cutoff. `k2.6`, `k2.7` and `k2.7-code` fail explicitly.
 - Uses `kimi -p ... --output-format stream-json`. The stored result contains the answer only; failures are errors. `respin` continues the session ID returned by Kimi. Legacy 1.x sessions require a fresh spin.
 - Prompt mode automatically permits shell commands and file operations, subject to configured deny rules. **This is a shell-capable agent**, including when called by Mill. `system_prompt` is prepended as user instructions, not installed as a privileged system message.
 - Default, `careful`, `readonly`, and `manual` allow writes to the working directory and six Kimi data paths: `sessions/`, `locks/`, `credentials/`, `oauth/`, `logs/`, and `session_index.jsonl`. Kimi's installed binary and user-level config, hooks, plugins, and MCP declarations stay read-only. The workspace catalog and disposable cache use private storage.
@@ -591,12 +593,12 @@ Spindle supports multiple AI agent harnesses, allowing you to choose the best to
 - State defaults to `~/.kimi-code`; override with `KIMI_CODE_HOME` (absolute with shards). `working_dir` is required and becomes process cwd. Bubblewrap is required for contained launches.
 - Use `harness="kimi"`. See [migration and live evidence](docs/KIMI_CODE_2.md) for aliases, permissions, and verification.
 
-Model catalog checked 2026-11-19. Claude rolling aliases and its `sonnet`
-default remain delegated to the CLI; direct Anthropic currently resolves Fable
-5.2 and Opus/Sonnet/Haiku 5.5, but other providers and overrides can differ.
-Older version pins remain available except confirmed retired Codex shortcuts.
-Gemini's default stays at 3.1 Pro Preview pending validation of a replacement.
-See the [model refresh evidence and decisions](docs/MODEL_REFRESH_2026_11_19.md)
+The December 18, 2026 audit found no change to Claude's rolling aliases.
+The CLI resolves `sonnet` (default), `opus` and `haiku` to 5.5 and `fable` to 5.2
+on direct Anthropic. Other providers and overrides can differ. Codex dropped
+the `5` and `5-mini` shortcuts after API shutdown. Full IDs still pass through.
+Gemini keeps its default pending a successful Helium CLI test.
+See the [model refresh evidence and decisions](docs/MODEL_REFRESH_2026_12_18.md)
 and [Codex account/version notes](docs/CODEX_SETUP.md#model-selection).
 
 ### Basic Usage
@@ -777,7 +779,7 @@ abandonment.
 - `harness` (optional): "claude-code" (default), "codex", "gemini", "kimi", or a lodged profile name (see [Profiles](#profiles))
 - `working_dir` (required): Project directory for every harness
 - `permission` (optional): "readonly" (alias "manual"), "careful" (default, = auto), "full", "shard", "careful+shard", "research", "research+shard", "auto", "auto+shard" (readonly/manual cannot be combined with shard intent; `auto` variants are Claude-only; other names map to harness-specific enforcement, and Kimi accepts them for compatibility but has no "careful" approval mode)
-- `model` (optional): Model to use ("sonnet", "opus", "fable", "haiku" rolling aliases or pinned "fable-5.2", "opus-5.5", "sonnet-5.5", "haiku-5.5" for Claude; "astra", "sol", "terra", "luna", "reserve" for Codex; "carbon", "neon", "hydrogen", "argon", "flash", "pro", "video" for Gemini; "k3.1" (K3.1 Pro default), "latest", "thinking", "code" (K2.8 Preview), "highspeed", "k3", "k3-256k", "k2.7-code-highspeed" for Kimi Code 2.x)
+- `model` (optional) selects a [harness model](#available-harnesses). Examples include Claude's rolling `sonnet` and pinned `sonnet-5.5`, Codex's rolling `astra` and pinned `6.3-astra` or `6.2-astra`, Gemini's `helium` or `4-helium`, and Kimi Code's `k3.1`. Use `spin_harnesses()` for all aliases. Kimi requires one of six registered subscription IDs after alias resolution.
 - `timeout` (optional): Auto-kill after N seconds
 - `wait` (default True): Block for the result; False returns an ID immediately
 - `wait_timeout` (optional): Stop waiting after N seconds without killing the spool; omitted or `0` means no deadline

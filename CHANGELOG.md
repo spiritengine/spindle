@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-18 — Built-in model refresh
+
+- On fresh Codex spins, `astra` now selects `gpt-6.3-astra`. Pin this release
+  with `6.3` or `6.3-astra`, or keep 6.2 with `6.2` or `6.2-astra`.
+  The default, `sol` and `codex` stay on 6.2 Sol. Removed the `5` and `5-mini`
+  shortcuts after API shutdown. Full model IDs still pass through.
+- Gemini adds `helium` for `gemini-helium` and `4-helium` for `gemini-4-helium`.
+  The default remains 3.1 Pro Preview. Documented Google's redirects for Argon,
+  2.5 Pro and 2.5 Flash without changing the IDs Spindle sends.
+- Claude and Kimi Code keep their aliases and defaults. K3 and K3 256K are
+  retiring. See the [December audit](docs/MODEL_REFRESH_2026_12_18.md).
+
 ## 2.0.0
 
 The MCP `spin` tool now waits for its agent and hands back the result. Every
