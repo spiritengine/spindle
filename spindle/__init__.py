@@ -486,11 +486,12 @@ _BASE_SUPERVISOR_CAPABILITIES = (
     "owner-episode-v1",
     "owner-convergence-v1",
 )
-_ANTIGRAVITY_SUPERVISOR_CAPABILITY = "antigravity-owner-convergence-v1"
+_ANTIGRAVITY_SUPERVISOR_CAPABILITY = "antigravity-owner-convergence-v2"
 SUPERVISOR_CAPABILITIES = (*_BASE_SUPERVISOR_CAPABILITIES, _ANTIGRAVITY_SUPERVISOR_CAPABILITY)
 REQUIRED_SUPERVISOR_CAPABILITIES = frozenset(_BASE_SUPERVISOR_CAPABILITIES)
 SUPERVISOR_POLL_INTERVAL = float(os.environ.get("SPINDLE_SUPERVISOR_POLL_INTERVAL", "0.5"))
 SUPERVISOR_IDLE_GRACE = float(os.environ.get("SPINDLE_SUPERVISOR_IDLE_GRACE", "5"))
+_SUPERVISOR_START_TIMEOUT = 10
 
 # Poll interval for draining the queue before a reload (spindle_reload)
 RELOAD_DRAIN_POLL_INTERVAL = 5  # seconds
@@ -2040,7 +2041,7 @@ def _supervisor_control_lock() -> Generator[None, None, None]:
 def _read_supervisor_record() -> Optional[dict]:
     try:
         data = json.loads(_supervisor_record_path().read_text())
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -2318,16 +2319,50 @@ def _ensure_store_supervisor_locked(*, harness: Optional[str] = None) -> tuple[b
             return (error is None, f"Error: {error}" if error else None)
 
         try:
+            # Invalidate any stale proof before transferring the lifetime lock.
+            # Another launcher may acquire the control lock if we die after spawn.
+            if _read_supervisor_record():
+                _write_supervisor_record({})
             proc = _launch_store_supervisor(lock_fd)
         except Exception as exc:
             return False, f"Error: Failed to start store supervisor: {exc}"
 
-        # The inherited descriptor already makes the child the lifetime owner.
-        # Publish compatibility before releasing the control lock so a waiting
-        # launcher never observes a locked store with no handshake.
-        _write_supervisor_record(_supervisor_identity(proc.pid))
-        _reap_supervisor_handle_later(proc, SPINDLE_DIR)
-        return True, None
+        # The child publishes before its first pass, without taking the control
+        # lock. Keep the lock across this handshake and the caller's reservation.
+        # In particular, an old entry point can only advertise its own support.
+        deadline = time.monotonic() + _SUPERVISOR_START_TIMEOUT
+        error = "store supervisor did not publish a valid startup record"
+        store = str(SPINDLE_DIR.resolve())
+        try:
+            while proc.poll() is None and time.monotonic() < deadline:
+                record = _read_supervisor_record()
+                if (
+                    record
+                    and type(record.get("pid")) is int
+                    and record.get("pid") == proc.pid
+                    and record.get("store") == store
+                    and "retired_at" not in record
+                ):
+                    incompatible = _supervisor_compatibility_error(record, harness=harness)
+                    if incompatible is None and proc.poll() is None:
+                        _reap_supervisor_handle_later(proc, SPINDLE_DIR)
+                        error = None
+                        return True, None
+                    if incompatible is not None:
+                        error = incompatible
+                    break
+                time.sleep(0.02)
+        finally:
+            # A failed handshake must release the inherited lifetime claim,
+            # including when a child hangs or the caller is interrupted.
+            if error is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        return False, f"Error: {error}"
     finally:
         os.close(lock_fd)
 
@@ -5336,7 +5371,9 @@ def _spool_terminal_output_scan(spool: dict, stdout_path: Path, stderr_path: Pat
     output until the capture next changes.
     """
     read_failed = False
-    if spool.get("harness") != "codex" and stdout_path.exists():
+    # Antigravity stream events are interpreted after owner cleanup. A worker
+    # can be stopped in the middle of writing an event or a UTF-8 character.
+    if spool.get("harness") not in {"codex", "antigravity"} and stdout_path.exists():
         try:
             content = stdout_path.read_text()
         except IOError:
@@ -12231,6 +12268,7 @@ def _antigravity_spin_sync(
                     Path(binary),
                     Path(bwrap),
                     Path(sys.executable).resolve(),
+                    Path(sys._base_executable).resolve(),
                     Path(antigravity.__file__).resolve().parent,
                     SPINDLE_DIR.resolve(),
                 ],

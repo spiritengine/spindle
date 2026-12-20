@@ -281,7 +281,7 @@ def test_concurrent_launchers_share_one_store_owner(supervisor_env):
         "supervisor-compatibility-ranges",
         "owner-episode-v1",
         "owner-convergence-v1",
-        "antigravity-owner-convergence-v1",
+        "antigravity-owner-convergence-v2",
     ]
     assert _pid_alive(record["pid"])
     terminal = [_wait_spool(store, spool_id, "complete") for spool_id in spool_ids]

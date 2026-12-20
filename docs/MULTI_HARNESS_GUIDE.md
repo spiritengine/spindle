@@ -464,8 +464,9 @@ including loopback access for SKEIN. A syscall filter blocks new Unix sockets,
 including Linux abstract sockets. The supplied D-Bus address reaches a
 short-lived, authenticated loopback relay and an `xdg-dbus-proxy` socket
 mounted in private `/run`. The filter permits Secret Service session and lookup
-methods and limits secret reads and updates to agy's existing Google OAuth
-item in the login collection. This requires an existing unlocked login
+methods and limits secret reads to agy's existing Google OAuth
+item in the login collection. The relay answers the CLI's unlock requests for
+that item and its collection locally. This requires an existing unlocked login
 keyring, `gdbus` and `libseccomp.so.2`. Spindle checks the official CLI's login
 status before executing the model command. A failed check fails the launch.
 

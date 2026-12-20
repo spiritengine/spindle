@@ -23,6 +23,11 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 OWNER_EPISODE_FORMAT = "spindle.owner-episode/1"
+# Older convergence code refuses unknown episode formats before terminalizing.
+# Antigravity needs that refusal because its exit code alone can mean success
+# or a tool denial, depending on the stream.
+_ANTIGRAVITY_EPISODE_FORMAT = "spindle.owner-episode/1+antigravity"
+_OWNER_EPISODE_FORMATS = (OWNER_EPISODE_FORMAT, _ANTIGRAVITY_EPISODE_FORMAT)
 OWNER_EPISODE_KEY = "owner_episode"
 
 _EPISODE_PHASES = frozenset(
@@ -807,7 +812,7 @@ def transition_owner_episode(
 
         if create_only and destination != "reserved":
             raise ValueError("create-only owner episode publication must create an initial reservation")
-        if current is not None and current.get("format") != OWNER_EPISODE_FORMAT:
+        if current is not None and current.get("format") not in _OWNER_EPISODE_FORMATS:
             return EpisodeTransitionResult(False, "unknown_episode_format", current)
         if not isinstance(generation, int) or isinstance(generation, bool) or generation <= 0:
             return EpisodeTransitionResult(False, "stale_generation", current)
@@ -847,8 +852,9 @@ def transition_owner_episode(
 
         now = _utc_now()
         if reseed:
+            harness = (record_updates or {}).get("harness", record.get("harness"))
             episode = {
-                "format": OWNER_EPISODE_FORMAT,
+                "format": _ANTIGRAVITY_EPISODE_FORMAT if harness == "antigravity" else OWNER_EPISODE_FORMAT,
                 "generation": generation,
                 "revision": 1,
                 "phase": "reserved",
@@ -975,7 +981,7 @@ def _valid_abandonment(episode: dict) -> bool:
 def _episode_malformed_reason(episode) -> Optional[str]:
     if not isinstance(episode, dict):
         return "malformed_episode"
-    if episode.get("format") != OWNER_EPISODE_FORMAT:
+    if episode.get("format") not in _OWNER_EPISODE_FORMATS:
         return "unknown_episode_format"
     for name in ("generation", "revision"):
         value = episode.get(name)
@@ -1567,7 +1573,6 @@ def retire_owner_artifacts(
     episode = record.get(OWNER_EPISODE_KEY)
     unbound_abort = (
         isinstance(episode, dict)
-        and episode.get("format") == OWNER_EPISODE_FORMAT
         and episode.get("phase") == "aborted"
         and "lock" not in episode
         and _episode_malformed_reason(episode) is None

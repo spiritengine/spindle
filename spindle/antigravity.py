@@ -110,7 +110,12 @@ def _overlap(first: Path, second: Path) -> bool:
 
 def _check_writable(path: Path, protected: list[Path]) -> None:
     try:
-        canonical = path.resolve()
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            canonical = path.parent.resolve(strict=True) / path.name
+        else:
+            canonical = path.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise ValueError(f"Cannot resolve Antigravity writable path {path}: {exc}") from exc
     if not path.is_absolute() or canonical != path:
@@ -320,6 +325,9 @@ def natural_result(stdout: str, stderr: str, exit_code: int | None) -> dict:
     denied = bool(_HEADLESS_DENIAL.search(stderr))
     for line in stdout.splitlines():
         if not line.strip():
+            continue
+        if re.search(r"[\udc80-\udcff]", line):
+            malformed = True
             continue
         try:
             event = json.loads(line)

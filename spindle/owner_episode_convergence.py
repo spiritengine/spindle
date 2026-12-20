@@ -332,6 +332,14 @@ def _current_generation_requests(spool_id: str, generation: int | None) -> tuple
         return MailboxUnavailable(f"{type(exc).__name__}: {exc}")
 
 
+def _read_stdout(path: Path, record: dict) -> str:
+    if record.get("harness") == "antigravity":
+        # A terminated provider may leave an incomplete UTF-8 character. Keep
+        # the original bytes for transcripts and let the parser reject that line.
+        return path.read_text(encoding="utf-8", errors="surrogateescape")
+    return path.read_text()
+
+
 def _capture(
     spool_id: str,
     observer: ObserverIdentity,
@@ -368,11 +376,14 @@ def _capture(
     stdout_path = spindle._get_output_path(spool_id)
     stderr_path = spindle._get_stderr_path(spool_id)
     try:
-        stdout = stdout_path.read_text()
+        stdout = _read_stdout(stdout_path, record)
     except (FileNotFoundError, OSError):
         stdout = ""
     try:
-        stderr = stderr_path.read_text()
+        if record.get("harness") == "antigravity":
+            stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+        else:
+            stderr = stderr_path.read_text()
     except (FileNotFoundError, OSError):
         stderr = ""
     meaning = classify_owner_episode_record(record, observer)
@@ -773,7 +784,7 @@ def _projection(captured: CapturedOwnerEpisodeEvidence) -> TerminalProjection:
 
 
 def _digest(text: str) -> str:
-    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+    return "sha256:" + hashlib.sha256(text.encode(errors="surrogateescape")).hexdigest()
 
 
 def _entry(kind: str, key: Any, intent: dict) -> dict:
@@ -837,7 +848,7 @@ def _obligations(captured: CapturedOwnerEpisodeEvidence, projection: TerminalPro
                 "source": "stdout_capture",
                 "source_path": str(captured.output["stdout_path"]),
                 "digest": digest,
-                "size": len(stdout.encode()),
+                "size": len(stdout.encode(errors="surrogateescape")),
             }
             entries["natural_transcript"] = _entry("natural_transcript", f"{generation}/transcript/{digest}", intent)
     return entries
@@ -1315,13 +1326,16 @@ def _run_obligations(spool_id: str, record: dict) -> dict:
             elif kind == "natural_transcript":
                 intent = entry["intent"]
                 source = Path(intent["source_path"])
-                stdout = source.read_text()
-                if _digest(stdout) != intent["digest"] or len(stdout.encode()) != intent["size"]:
+                stdout = _read_stdout(source, record)
+                if (
+                    _digest(stdout) != intent["digest"]
+                    or len(stdout.encode(errors="surrogateescape")) != intent["size"]
+                ):
                     raise OSError("stdout capture no longer matches transcript intent")
                 transcript = spindle._get_transcript_path(spool_id)
                 transcript.parent.mkdir(parents=True, exist_ok=True)
-                transcript.write_text(stdout)
-                if _digest(transcript.read_text()) != intent["digest"]:
+                transcript.write_text(stdout, errors="surrogateescape")
+                if _digest(_read_stdout(transcript, record)) != intent["digest"]:
                     raise OSError("persisted transcript digest mismatch")
                 _mark(record, kind, completion={"path": str(transcript), "digest": intent["digest"]})
         except Exception as exc:  # durable effects report errors and remain retryable

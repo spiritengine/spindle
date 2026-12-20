@@ -14,6 +14,7 @@ import signal
 import socket
 import socketserver
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,7 +37,7 @@ def _session_address() -> str:
     return address
 
 
-def _keyring_rules(address: str) -> list[str]:
+def _keyring_rules(address: str) -> tuple[str, list[str]]:
     """Resolve only the OAuth item's object path, without fetching its secret."""
     gdbus = shutil.which("gdbus", path=os.defpath)
     if not gdbus:
@@ -76,14 +77,12 @@ def _keyring_rules(address: str) -> list[str]:
         raise ValueError("Antigravity requires one existing Google OAuth item in the Secret Service login keyring")
     rules = [
         f"org.freedesktop.DBus.Properties.Get@{_ROOT}",
-        f"org.freedesktop.Secret.Service.Unlock@{_ROOT}",
         f"org.freedesktop.Secret.Service.OpenSession@{_ROOT}",
         f"org.freedesktop.Secret.Collection.SearchItems@{_COLLECTION}",
         f"org.freedesktop.Secret.Item.GetSecret@{item[1]}",
-        f"org.freedesktop.Secret.Item.SetSecret@{item[1]}",
         f"org.freedesktop.Secret.Session.Close@{_ROOT}/session/*",
     ]
-    return [f"--call={_SERVICE}={rule}" for rule in rules]
+    return item[1], [f"--call={_SERVICE}={rule}" for rule in rules]
 
 
 def _ready(fd: int, label: str) -> bytes:
@@ -98,7 +97,17 @@ def _outside(configuration: list, command: list[str]) -> int:
     if not proxy_binary:
         raise ValueError("Antigravity requires xdg-dbus-proxy for contained Google OAuth")
     address = _session_address()
-    rules = _keyring_rules(address)
+    item, rules = _keyring_rules(address)
+    runtime = Path(__file__).resolve()
+    # The runtime has no venv dependencies. The venv entry point itself may
+    # live in host /tmp, which disappears inside the container.
+    python = str(Path(sys._base_executable).resolve())
+    imports = []
+    if runtime.is_relative_to("/tmp"):
+        # Private /tmp hides a temporary install or checkout. Expose only the
+        # trusted launcher and its startup-probe module, both read-only.
+        for source in (runtime, runtime.with_name("antigravity.py")):
+            imports.extend(["--ro-bind", str(source), str(source)])
     # The proxy watches a socket held solely by this process, including if
     # the owner has to kill this process without running Python's cleanup.
     with tempfile.TemporaryDirectory(prefix="spindle-agy-", dir="/tmp") as directory:
@@ -117,10 +126,11 @@ def _outside(configuration: list, command: list[str]) -> int:
             try:
                 child.close()
                 _ready(local.fileno(), "filtered Secret Service proxy")
-                inside = json.dumps([binary, cwd, state, writable, terminal_sandbox, mount_write])
+                inside = json.dumps([binary, cwd, state, writable, terminal_sandbox, mount_write, item])
                 worker = subprocess.Popen(
                     [
                         *prefix[:-1],
+                        *imports,
                         "--tmpfs",
                         str(Path(_PROXY).parent),
                         "--ro-bind",
@@ -131,10 +141,11 @@ def _outside(configuration: list, command: list[str]) -> int:
                         "--unsetenv",
                         "DBUS_SESSION_BUS_ADDRESS",
                         "--",
-                        sys.executable,
+                        python,
                         "-I",
+                        "-S",
                         "-B",
-                        str(Path(__file__).resolve()),
+                        str(runtime),
                         "inside",
                         inside,
                         *command,
@@ -211,6 +222,95 @@ def _verify_grant(grant: Path) -> None:
                 check(os.stat(name, dir_fd=fd, follow_symlinks=False), Path(parent) / name)
 
 
+class _UnlockReply:
+    """Agy asks to unlock even an unlocked collection and item. Reply locally."""
+
+    def __init__(self, item: str):
+        self.paths = {_COLLECTION.encode(), item.encode()}
+        self.gio = ctypes.CDLL("libgio-2.0.so.0")  # Also required by gdbus.
+        ptr, size, string, uint, integer = (
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+        )
+        signatures = {
+            "g_dbus_message_new_from_blob": (ptr, [ptr, size, integer, ptr]),
+            "g_dbus_message_get_member": (string, [ptr]),
+            "g_dbus_message_get_interface": (string, [ptr]),
+            "g_dbus_message_get_destination": (string, [ptr]),
+            "g_dbus_message_get_path": (string, [ptr]),
+            "g_dbus_message_get_body": (ptr, [ptr]),
+            "g_dbus_message_new_method_reply": (ptr, [ptr]),
+            "g_dbus_message_set_serial": (None, [ptr, uint]),
+            "g_dbus_message_set_sender": (None, [ptr, string]),
+            "g_dbus_message_set_body": (None, [ptr, ptr]),
+            "g_dbus_message_to_blob": (ptr, [ptr, ctypes.POINTER(size), integer, ptr]),
+            "g_variant_get_type_string": (string, [ptr]),
+            "g_variant_get_child_value": (ptr, [ptr, size]),
+            "g_variant_get_objv": (ctypes.POINTER(string), [ptr, ctypes.POINTER(size)]),
+            "g_variant_parse": (ptr, [ptr, string, ptr, ptr, ptr]),
+            "g_variant_unref": (None, [ptr]),
+            "g_object_unref": (None, [ptr]),
+            "g_free": (None, [ptr]),
+        }
+        for name, (restype, argtypes) in signatures.items():
+            function = getattr(self.gio, name)
+            function.restype = restype
+            function.argtypes = argtypes
+
+    def for_message(self, frame: bytes) -> bytes | None:
+        if frame[1] != 1 or b"Unlock\x00" not in frame:  # METHOD_CALL
+            return None
+        gio = self.gio
+        message = gio.g_dbus_message_new_from_blob(frame, len(frame), 0, None)
+        if not message:
+            raise ValueError("Malformed D-Bus message")
+        try:
+            if (
+                gio.g_dbus_message_get_destination(message) != _SERVICE.encode()
+                or gio.g_dbus_message_get_path(message) != _ROOT.encode()
+                or gio.g_dbus_message_get_interface(message) not in (None, b"org.freedesktop.Secret.Service")
+                or gio.g_dbus_message_get_member(message) != b"Unlock"
+            ):
+                return None
+            body = gio.g_dbus_message_get_body(message)
+            if not body or gio.g_variant_get_type_string(body) != b"(ao)":
+                return None
+            paths = gio.g_variant_get_child_value(body, 0)
+            count = ctypes.c_size_t()
+            values = gio.g_variant_get_objv(paths, ctypes.byref(count))
+            try:
+                if not 0 < count.value <= len(self.paths) or not set(values[: count.value]) <= self.paths:
+                    return None  # The upstream proxy denies this call.
+                unlocked = b", ".join(b"objectpath '" + path + b"'" for path in values[: count.value])
+            finally:
+                gio.g_free(values)
+                gio.g_variant_unref(paths)
+            return self._serialize(message, b"([" + unlocked + b"], objectpath '/')")
+        finally:
+            gio.g_object_unref(message)
+
+    def _serialize(self, message: int, body: bytes) -> bytes:
+        gio = self.gio
+        reply = gio.g_dbus_message_new_method_reply(message)
+        try:
+            gio.g_dbus_message_set_sender(reply, _SERVICE.encode())
+            gio.g_dbus_message_set_serial(reply, 1)
+            gio.g_dbus_message_set_body(reply, gio.g_variant_parse(None, body, None, None, None))
+            size = ctypes.c_size_t()
+            blob = gio.g_dbus_message_to_blob(reply, ctypes.byref(size), 0, None)
+            if not blob:
+                raise ValueError("Cannot serialize Secret Service Unlock reply")
+            try:
+                return ctypes.string_at(blob, size.value)
+            finally:
+                gio.g_free(blob)
+        finally:
+            gio.g_object_unref(reply)
+
+
 class _SecretConnection(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         incoming = self.request
@@ -227,20 +327,54 @@ class _SecretConnection(socketserver.BaseRequestHandler):
         with socket.socket(socket.AF_UNIX) as outgoing:
             outgoing.settimeout(5)
             outgoing.connect(_PROXY)
-            peers = {incoming: outgoing, outgoing: incoming}
-            while ready := select.select(peers, [], [])[0]:
-                for source in ready:
-                    data = source.recv(65536)
-                    if not data:
+            self.relay(incoming, outgoing)
+
+    def relay(self, incoming: socket.socket, outgoing: socket.socket) -> None:
+        buffer = bytearray()
+        authenticating = True
+        while ready := select.select([incoming, outgoing], [], [])[0]:
+            for source in ready:
+                data = source.recv(65536)
+                if not data:
+                    return
+                if source is outgoing:
+                    incoming.sendall(data)
+                    continue
+                buffer.extend(data)
+                while authenticating and (end := buffer.find(b"\r\n")) >= 0:
+                    line = bytes(buffer[:end])
+                    del buffer[: end + 2]
+                    outgoing.sendall(line + b"\r\n")
+                    authenticating = line != b"BEGIN"
+                if authenticating:
+                    if len(buffer) > 4096:
                         return
-                    peers[source].sendall(data)
+                    continue
+                while len(buffer) >= 16:
+                    endian = {ord("l"): "<", ord("B"): ">"}.get(buffer[0])
+                    if endian is None:
+                        return
+                    body, _, headers = struct.unpack_from(endian + "III", buffer, 4)
+                    size = ((16 + headers + 7) & ~7) + body
+                    if size > 1024 * 1024:
+                        return
+                    if len(buffer) < size:
+                        break
+                    frame = bytes(buffer[:size])
+                    del buffer[:size]
+                    reply = self.server.unlock.for_message(frame)
+                    if reply is not None:
+                        incoming.sendall(reply)
+                    else:
+                        outgoing.sendall(frame)
 
 
 class _SecretBridge(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
-    def __init__(self, nonce: bytes):
+    def __init__(self, nonce: bytes, item: str):
         self.nonce = nonce
+        self.unlock = _UnlockReply(item)
         super().__init__(("127.0.0.1", 0), _SecretConnection)
 
     def handle_error(self, request: socket.socket, client_address: tuple) -> None:
@@ -254,7 +388,7 @@ def _prctl(option: int, argument: int) -> None:
         raise OSError(ctypes.get_errno(), "Antigravity cannot protect its temporary runtime")
 
 
-def _start_bridge() -> str:
+def _start_bridge(item: str) -> str:
     # agy's D-Bus client supports nonce-tcp. Keep IP networking intact and
     # reach the mounted Unix socket from this trusted relay. The worker itself
     # cannot open Unix sockets, including abstract addresses on the host.
@@ -264,7 +398,7 @@ def _start_bridge() -> str:
     with os.fdopen(fd, "wb") as stream:
         stream.write(nonce)
     parent = os.getpid()
-    with _SecretBridge(nonce) as bridge:
+    with _SecretBridge(nonce, item) as bridge:
         if os.fork() == 0:
             try:
                 _prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
@@ -335,13 +469,13 @@ def _inside(configuration: list, command: list[str]) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from antigravity import startup_probe
 
-    binary, cwd, state, writable, terminal_sandbox, mount_ready = configuration
+    binary, cwd, state, writable, terminal_sandbox, mount_ready, item = configuration
     with os.fdopen(mount_ready, "wb") as ready:
         if not Path(_PROXY).is_socket():
             raise ValueError("Antigravity filtered Secret Service socket is missing")
         ready.write(b"ready")
     _verify_mounts(cwd, state, writable)
-    os.environ["DBUS_SESSION_BUS_ADDRESS"] = _start_bridge()
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = _start_bridge(item)
     os.environ["XDG_RUNTIME_DIR"] = str(Path(_NONCE).parent)
     _deny_unix_ipc()
     startup_probe(binary, cwd, dict(os.environ), terminal_sandbox)

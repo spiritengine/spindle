@@ -127,6 +127,8 @@ def usage_step(index, usage, *, state="DONE", conversation_id=SESSION):
 
 
 PARTIAL_STREAM = stream(usage_step(1, USAGE)).rsplit('{"event": "result"', 1)[0]
+TRUNCATED_EVENT = b'{"event":"step_update","text":"\xe2\x82'
+ENSURE_SUPERVISOR = spindle._ensure_store_supervisor_locked
 
 
 def test_usage_sums_each_done_step_once_when_final_is_absent():
@@ -147,6 +149,14 @@ def test_usage_sums_each_done_step_once_when_final_is_absent():
         "output_tokens": USAGE["output_tokens"] + 3,
         "total_tokens": USAGE["total_tokens"] + 13,
     }
+
+
+def test_invalid_utf8_cannot_turn_into_a_successful_result():
+    stdout = stream(usage_step(1, USAGE)).replace("worker result", "worker \udce2 result")
+    facts = antigravity.natural_result(stdout, "", 0)
+    assert facts["status"] == "error"
+    assert facts["session_id"] == SESSION
+    assert facts["cost"] == USAGE
 
 
 def test_model_alias_selects_catalog_helium_low():
@@ -204,6 +214,8 @@ def fake_agy(tmp_path, monkeypatch):
         "    sys.exit(1)\n"
         "elif args[-1] == 'timeout':\n"
         f"    print({PARTIAL_STREAM!r}, end='', flush=True)\n"
+        "    os.write(2, b'partial log: \\xe2\\x82')\n"
+        f"    os.write(1, {TRUNCATED_EVENT!r})\n"
         "    import time\n"
         "    time.sleep(30)\n"
         "else:\n"
@@ -221,6 +233,14 @@ def fake_agy(tmp_path, monkeypatch):
     cwd = tmp_path / "project"
     cwd.mkdir()
     return fake, cwd, home
+
+
+@pytest.fixture
+def fake_bwrap(monkeypatch):
+    find = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda name, **kwargs: "/fake/bwrap" if name == "bwrap" else find(name, **kwargs)
+    )
 
 
 @pytest.fixture
@@ -261,10 +281,18 @@ def keyring(tmp_path, monkeypatch):
             "        if dict(attrs) == {'username':'antigravity-unified', 'service':'gemini'}:\n"
             "            return [path + '/fixture_oauth']\n"
             "        return [path + '/other_app']\n"
+            "class Service(dbus.service.Object):\n"
+            "    @dbus.service.method('org.freedesktop.Secret.Service', in_signature='ao', out_signature='aoo')\n"
+            "    def Unlock(self, paths):\n"
+            "        raise RuntimeError('Unlock reached the host')\n"
             "class Item(dbus.service.Object):\n"
             "    @dbus.service.method('org.freedesktop.Secret.Item', in_signature='o', out_signature='s')\n"
             "    def GetSecret(self, session):\n"
             "        return self.__dbus_object_path__.rsplit('/', 1)[1]\n"
+            "    @dbus.service.method('org.freedesktop.Secret.Item', in_signature='s')\n"
+            "    def SetSecret(self, secret):\n"
+            "        raise RuntimeError('SetSecret reached the host')\n"
+            "root = Service(name, '/org/freedesktop/secrets')\n"
             "collection = Collection(name, path)\n"
             "oauth = Item(name, path + '/fixture_oauth')\n"
             "unrelated = Item(name, path + '/other_app')\n"
@@ -323,11 +351,38 @@ async def test_owner_converges_through_mcp(fake_agy, prompt, status, origin, exi
         assert spindle._unspool_sync(record["id"]) == "worker result"
     if prompt == "refuse":
         assert record["error_kind"] == "permission_refused"
+    if prompt == "timeout":
+        assert spindle._get_output_path(record["id"]).read_bytes().endswith(TRUNCATED_EVENT)
+        assert spindle._get_stderr_path(record["id"]).read_bytes().endswith(b"\xe2\x82")
     assert spindle._respin_sync(record["id"], "resume").startswith("Error: Antigravity respin is unavailable")
     assert spindle._respin_sync(SESSION, "resume").startswith("Error: Antigravity respin is unavailable")
     before = spindle._get_spool_path(record["id"]).read_bytes()
     assert spindle._check_and_finalize_spool(record["id"])
     assert spindle._get_spool_path(record["id"]).read_bytes() == before
+
+
+async def test_drop_converges_with_truncated_utf8_without_bwrap(fake_agy):
+    _, cwd, _ = fake_agy
+    reply = await spindle.spin.fn(
+        "timeout", working_dir=str(cwd), harness="antigravity", permission="full", timeout=20, wait=False
+    )
+    spool_id = reply.structured_content["result"]
+    assert spool_id.startswith("antigravity-"), reply.structured_content
+    path = spindle._get_output_path(spool_id)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and (not path.exists() or not path.read_bytes().endswith(TRUNCATED_EVENT)):
+        await asyncio.sleep(0.02)
+    assert path.read_bytes().endswith(TRUNCATED_EVENT)
+    assert spindle._spin_drop_sync(spool_id).startswith("Cancellation requested")
+    while not spindle._check_and_finalize_spool(spool_id) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    record = spindle._read_spool(spool_id)
+    assert (record["status"], record["terminal_origin"], record["owner_episode"]["phase"]) == (
+        "error",
+        "accepted_drop",
+        "released",
+    )
+    assert record["session_id"] == SESSION and record["cost"] == USAGE
 
 
 def _spin(cwd, **kwargs):
@@ -366,8 +421,8 @@ def test_cli_discovery_and_dispatch(fake_agy, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["spool_id"] == "antigravity-fixture"
 
 
-def test_pre_antigravity_supervisor_refuses_reservation(fake_agy, tmp_path):
-    _, cwd, _ = fake_agy
+@pytest.fixture
+def pre_antigravity(tmp_path):
     source = Path(spindle.__file__).resolve().parent.parent
     revision = "829dc118d0e7d15725be55878739ba80bc7a8171"
     if (
@@ -383,6 +438,13 @@ def test_pre_antigravity_supervisor_refuses_reservation(fake_agy, tmp_path):
     old.mkdir()
     archive = subprocess.check_output(["git", "archive", revision, "spindle", "spindle_supervisor.py"], cwd=source)
     subprocess.run(["tar", "-xf", "-", "-C", str(old)], input=archive, check=True)
+    return old
+
+
+def test_pre_antigravity_supervisor_refuses_reservation(fake_agy, pre_antigravity):
+    _, cwd, _ = fake_agy
+    old = pre_antigravity
+    source = Path(spindle.__file__).resolve().parent.parent
     store = spindle.SPINDLE_DIR
     env = {
         **os.environ,
@@ -408,7 +470,7 @@ def test_pre_antigravity_supervisor_refuses_reservation(fake_agy, tmp_path):
             time.sleep(0.02)
         base = json.loads(handshake.read_text())
         assert base["pid"] == base_owner.pid
-        assert "antigravity-owner-convergence-v1" not in base["supervisor_capabilities"]
+        assert spindle._ANTIGRAVITY_SUPERVISOR_CAPABILITY not in base["supervisor_capabilities"]
         launch = """
 import sys
 from pathlib import Path
@@ -432,12 +494,130 @@ print(result)
         )
         assert result.returncode == 0, result.stderr
         assert "Error: active store supervisor capabilities are incompatible" in result.stdout
-        assert "antigravity-owner-convergence-v1" in result.stdout
+        assert spindle._ANTIGRAVITY_SUPERVISOR_CAPABILITY in result.stdout
         assert not list(store.glob("antigravity-*.json"))
         assert base_owner.poll() is None
     finally:
         base_owner.terminate()
         base_owner.wait(timeout=6)
+
+
+@pytest.mark.parametrize("harness", ["antigravity", "codex"])
+def test_fresh_launch_waits_for_old_entry_points_own_record(monkeypatch, pre_antigravity, harness):
+    monkeypatch.setattr(spindle, "_ensure_store_supervisor_locked", ENSURE_SUPERVISOR)
+    monkeypatch.setattr(spindle, "_supervisor_script_path", lambda: pre_antigravity / "spindle_supervisor.py")
+    monkeypatch.setattr(spindle, "_reap_supervisor_handle_later", lambda *args: None)
+    launch = spindle._launch_store_supervisor
+    children = []
+
+    def capture_child(fd):
+        child = launch(fd)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(spindle, "_launch_store_supervisor", capture_child)
+    try:
+        reserved, error = spindle._try_reserve_slot_and_create("fixture", reservation_metadata={"harness": harness})
+        (child,) = children
+        record = spindle._read_supervisor_record()
+        assert record["pid"] == child.pid
+        assert spindle._ANTIGRAVITY_SUPERVISOR_CAPABILITY not in record["supervisor_capabilities"]
+        if harness == "codex":
+            assert reserved and error is None
+            assert spindle._read_spool("fixture")["status"] == "pending"
+        else:
+            assert not reserved and spindle._ANTIGRAVITY_SUPERVISOR_CAPABILITY in error
+            assert spindle._read_spool("fixture") is None
+            assert child.poll() is not None
+            with spindle._supervisor_lifetime_lock_path().open("r") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        for child in children:
+            child.terminate()
+            child.wait(timeout=6)
+
+
+@pytest.mark.parametrize("handshake", [b"", b"\xff"])
+def test_fresh_launch_rejects_missing_or_invalid_child_handshake(monkeypatch, tmp_path, handshake):
+    monkeypatch.setattr(spindle, "_ensure_store_supervisor_locked", ENSURE_SUPERVISOR)
+    monkeypatch.setattr(spindle, "_SUPERVISOR_START_TIMEOUT", 1)
+    script = tmp_path / "silent-supervisor.py"
+    script.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "store = Path(sys.argv[sys.argv.index('--store') + 1])\n"
+        f"data = {handshake!r}\n"
+        "if data:\n"
+        "    (store / '.supervisor.json').write_bytes(data)\n"
+        "time.sleep(30)\n"
+    )
+    monkeypatch.setattr(spindle, "_supervisor_script_path", lambda: script)
+    spindle._write_supervisor_record({**spindle._supervisor_identity(os.getpid()), "opaque": True})
+    reserved, error = spindle._try_reserve_slot_and_create("fixture", reservation_metadata={"harness": "antigravity"})
+    assert not reserved and "did not publish a valid startup record" in error
+    assert spindle._read_spool("fixture") is None
+    if not handshake:
+        assert spindle._read_supervisor_record() == {"opaque": True}
+    with spindle._supervisor_lifetime_lock_path().open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_old_client_cannot_finalize_antigravity_refusal(fake_agy, pre_antigravity, monkeypatch):
+    _, cwd, _ = fake_agy
+    monkeypatch.setattr(spindle, "_start_spool_monitor", lambda _: None)
+    check = """
+import sys
+import time
+from pathlib import Path
+import spindle
+
+spindle.SPINDLE_DIR = Path(sys.argv[1])
+print('ready', flush=True)
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    for path in spindle.SPINDLE_DIR.glob('antigravity-*.json'):
+        spool = spindle._read_spool(path.stem)
+        if spool['owner_episode']['phase'] == 'cleanup_proven':
+            before = path.read_bytes()
+            assert not spindle._check_and_finalize_spool(path.stem)
+            assert path.read_bytes() == before
+            print('refused', flush=True)
+            while time.monotonic() < deadline:
+                spindle._check_and_finalize_spool(path.stem)
+                if spindle._read_spool(path.stem)['status'] == 'error':
+                    sys.exit(0)
+                time.sleep(0.01)
+    time.sleep(0.01)
+sys.exit('Antigravity refusal did not converge')
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", check, str(spindle.SPINDLE_DIR)],
+        cwd=pre_antigravity,
+        env={**os.environ, "_SPINDLE_STORE_SUPERVISOR": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as old:
+        try:
+            assert select.select([old.stdout], [], [], 10)[0] and old.stdout.readline().strip() == "ready"
+            spool_id = spindle._antigravity_spin_sync("refuse", str(cwd), None, None, 20, None, None, permission="full")
+            assert spool_id.startswith("antigravity-"), spool_id
+            # Let the old client reach the same publication window it used to
+            # win, then run the current applicator while that client polls.
+            assert select.select([old.stdout], [], [], 10)[0] and old.stdout.readline().strip() == "refused"
+            deadline = time.monotonic() + 6
+            while not spindle._check_and_finalize_spool(spool_id) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            record = spindle._read_spool(spool_id)
+            assert (record["status"], record["terminal_origin"], record["error_kind"]) == (
+                "error",
+                "natural_failure",
+                "permission_refused",
+            )
+            assert record["owner_episode"]["phase"] == "released"
+            assert old.wait(timeout=6) == 0
+        finally:
+            if old.poll() is None:
+                old.kill()
 
 
 def _bwrap():
@@ -590,11 +770,34 @@ permitted = call(service, collection + "fixture_oauth", method, "objpath:/")
 assert permitted.returncode == 0 and "fixture_oauth" in permitted.stdout, permitted.stderr
 blocked = call(service, collection + "other_app", method, "objpath:/")
 assert blocked.returncode != 0 and "AccessDenied" in blocked.stderr, blocked.stderr
+blocked = call(service, collection + "fixture_oauth", "org.freedesktop.Secret.Item.SetSecret", "string:fixture")
+assert blocked.returncode != 0 and "AccessDenied" in blocked.stderr, blocked.stderr
+unlock = "org.freedesktop.Secret.Service.Unlock"
+root = "/org/freedesktop/secrets"
+for path in (collection.rstrip("/"), collection + "fixture_oauth"):
+    unlocked = call(service, root, unlock, "array:objpath:" + path)
+    assert unlocked.returncode == 0 and path in unlocked.stdout, unlocked.stderr
+blocked = call(service, root, unlock, "array:objpath:" + collection + "fixture_oauth," + collection + "other_app")
+assert blocked.returncode != 0 and "AccessDenied" in blocked.stderr, blocked.stderr
 blocked = call("org.freedesktop.DBus", "/org/freedesktop/DBus",
                "org.freedesktop.DBus.GetNameOwner", "string:org.freedesktop.systemd1")
 assert blocked.returncode != 0, blocked.stdout
 """
     probe = _boxed(fake_agy, keyring, command=[sys.executable, "-I", "-c", script])
+    assert probe.returncode == 0, probe.stderr
+
+
+@pytest.mark.ns_required
+def test_runtime_imports_from_temporary_install(fake_agy, keyring, tmp_path, monkeypatch):
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=10)
+    package = next(venv.glob("lib/python*")) / "site-packages" / "spindle"
+    package.mkdir(parents=True)
+    for name in ("antigravity.py", "antigravity_runtime.py"):
+        shutil.copy(Path(antigravity.__file__).with_name(name), package)
+    monkeypatch.setattr(antigravity, "__file__", str(package / "antigravity.py"))
+    monkeypatch.setattr(sys, "executable", str(venv / "bin" / "python"))
+    probe = _boxed(fake_agy, keyring, command=["/bin/true"])
     assert probe.returncode == 0, probe.stderr
 
 
@@ -640,10 +843,11 @@ async def test_contained_owner_cleans_proxy_and_keeps_partial_usage(fake_agy, ke
     deadline = time.monotonic() + 14
     if condition in {"drop", "timeout"}:
         stdout = spindle.SPINDLE_DIR / f"{spool_id}.stdout"
-        while time.monotonic() < deadline and (not stdout.exists() or "step_update" not in stdout.read_text()):
+        while time.monotonic() < deadline and (not stdout.exists() or TRUNCATED_EVENT not in stdout.read_bytes()):
             await asyncio.sleep(0.02)
-        assert _proxy_pids(address), (spindle.SPINDLE_DIR / f"{spool_id}.stderr").read_text()
-        assert '"event": "result"' not in stdout.read_text()
+        assert _proxy_pids(address), (spindle.SPINDLE_DIR / f"{spool_id}.stderr").read_bytes()
+        assert TRUNCATED_EVENT in stdout.read_bytes()
+        assert b'"event": "result"' not in stdout.read_bytes()
     if condition == "drop":
         await spindle.spin_drop.fn(spool_id)
     while time.monotonic() < deadline and not spindle._check_and_finalize_spool(spool_id):
@@ -685,16 +889,12 @@ def test_containment_failure_never_starts_provider(fake_agy, monkeypatch):
     assert "require bubblewrap" in _spin(cwd, permission="full", shard=True)
 
 
-def test_pre_spawn_failure_keeps_readonly_retry_policy(fake_agy, monkeypatch):
+def test_pre_spawn_failure_keeps_readonly_retry_policy(fake_agy, fake_bwrap, monkeypatch):
     _, cwd, _ = fake_agy
 
     def failed_probe(*args):
         raise ValueError("fixture containment failure")
 
-    find = shutil.which
-    monkeypatch.setattr(
-        shutil, "which", lambda name, **kwargs: "/fake/bwrap" if name == "bwrap" else find(name, **kwargs)
-    )
     monkeypatch.setattr(antigravity, "containment", lambda *args, **kwargs: failed_probe())
     monkeypatch.setattr(spindle, "_start_spool_process", lambda *args: pytest.fail("provider was started"))
     assert _spin(cwd, permission="readonly") == "Error: fixture containment failure"
@@ -705,17 +905,19 @@ def test_pre_spawn_failure_keeps_readonly_retry_policy(fake_agy, monkeypatch):
     assert record["model"] == antigravity.DEFAULT_MODEL
 
 
-def test_research_symlink_loop_is_rejected_before_reservation(fake_agy, monkeypatch):
+@pytest.mark.parametrize("target", ["file:loop", "dir:loop", "file:loop/report", "dir:loop/output"])
+def test_research_symlink_loop_is_rejected_before_reservation(fake_agy, fake_bwrap, monkeypatch, target):
     _, cwd, _ = fake_agy
     loop = cwd / "loop"
     loop.symlink_to(loop.name)
     monkeypatch.setattr(spindle, "_try_reserve_slot_and_create", lambda *args, **kwargs: pytest.fail("slot reserved"))
-    result = _spin(cwd, permission="research", research_target=f"file:{loop}")
-    assert result.startswith("Error: Cannot resolve Antigravity writable path")
+    kind, name = target.split(":")
+    result = _spin(cwd, permission="research", research_target=f"{kind}:{cwd / name}")
+    assert result.startswith("Error:") and str(loop) in result
     assert not list(spindle.SPINDLE_DIR.glob("antigravity-*.json"))
 
 
-def test_shard_resolution_failure_settles_reserved_launch(fake_agy, monkeypatch):
+def test_shard_resolution_failure_settles_reserved_launch(fake_agy, fake_bwrap, monkeypatch):
     _, cwd, _ = fake_agy
     loop = cwd / "loop"
     loop.symlink_to(loop.name)
@@ -760,14 +962,10 @@ async def test_retry_repeats_policy_and_shard_intent_after_startup_failure(fake_
     assert kwargs["research_target"] == "site:fixture"
 
 
-def test_research_site_preamble_and_outer_mount_policy(fake_agy, monkeypatch):
+def test_research_site_preamble_and_outer_mount_policy(fake_agy, fake_bwrap, monkeypatch):
     _, cwd, _ = fake_agy
     monkeypatch.setattr(spindle, "_validate_research_target", lambda target, _: spindle._parse_research_target(target))
     monkeypatch.setattr(antigravity, "startup_probe", lambda *args: None)
-    find = shutil.which
-    monkeypatch.setattr(
-        shutil, "which", lambda name, **kwargs: "/fake/bwrap" if name == "bwrap" else find(name, **kwargs)
-    )
     launched = []
     monkeypatch.setattr(spindle, "_start_spool_process", lambda *args: launched.append(args))
     assert _spin(cwd, permission="research", research_target="site:fixture").startswith("antigravity-")
