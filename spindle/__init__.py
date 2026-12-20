@@ -1612,7 +1612,7 @@ def _read_spool_capture_lines(spool_id: str, suffix: str) -> Optional[list]:
                     _spool_artifact_path(spool_id, suffix),
                     "r",
                     encoding="utf-8",
-                    errors="surrogateescape",
+                    errors="replace",
                 )
             except FileNotFoundError:
                 continue
@@ -13745,6 +13745,18 @@ def _doctor_smoke_spin(harness: str, working_dir: str, model: Optional[str], tim
             "doctor,smoke",
             None,
             permission="readonly",
+        )
+    if harness == "antigravity":
+        return _antigravity_spin_sync(
+            DOCTOR_SMOKE_PROMPT,
+            working_dir,
+            model,
+            None,
+            timeout,
+            "doctor,smoke",
+            None,
+            permission="readonly",
+            skeinless=True,
         )
     return _spin_sync(
         DOCTOR_SMOKE_PROMPT,

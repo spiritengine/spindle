@@ -14035,6 +14035,18 @@ class TestDoctorSmoke:
     def _no_finalize(self, monkeypatch):
         monkeypatch.setattr(spindle, "_check_and_finalize_spool", lambda spool_id: True)
 
+    def test_antigravity_dispatches_to_antigravity_launcher(self, monkeypatch, tmp_path):
+        calls = []
+        monkeypatch.setattr(
+            spindle,
+            "_antigravity_spin_sync",
+            lambda *args, **kwargs: calls.append((args, kwargs)) or "agy-smoke",
+        )
+        monkeypatch.setattr(spindle, "_spin_sync", lambda *args, **kwargs: pytest.fail("used Claude launcher"))
+        result = spindle._doctor_smoke_spin("antigravity", str(tmp_path), None, 5)
+        assert result == "agy-smoke"
+        assert calls and calls[0][1]["permission"] == "readonly"
+
     def test_token_match_is_ok(self, monkeypatch):
         self._no_finalize(monkeypatch)
         self._seed("smoke001", "complete", spindle.DOCTOR_SMOKE_TOKEN)

@@ -160,10 +160,11 @@ def test_invalid_utf8_cannot_turn_into_a_successful_result():
 
 
 def test_json_unicode_separators_are_not_stream_record_boundaries():
-    stdout = stream(response="worker \u0085 \u2028 \u2029 result")
+    stdout = stream().replace("worker result", "worker \u0085 \u2028 \u2029 result")
     facts = antigravity.natural_result(stdout, "", 0)
     assert facts["status"] == "complete"
     assert facts["error"] is None
+    assert facts["result"] == "worker \u0085 \u2028 \u2029 result"
     assert facts["cost"] == USAGE
 
 
