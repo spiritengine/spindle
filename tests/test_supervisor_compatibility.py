@@ -64,6 +64,14 @@ def test_current_identity_is_truthful_and_rejected_by_pre_bridge_reader():
     assert spindle._supervisor_compatibility_error(record) is None
 
 
+def test_retired_supervisor_record_cannot_prove_compatibility():
+    record = spindle._supervisor_identity(123)
+    record["retired_at"] = "2026-12-20T00:00:00"
+    error = spindle._supervisor_compatibility_error(record, harness="antigravity")
+    assert error is not None
+    assert "retired" in error
+
+
 def test_complete_negotiation_replaces_scalar_equality():
     record = spindle._supervisor_identity(123)
     record["supervisor_protocol_version"] = 999
