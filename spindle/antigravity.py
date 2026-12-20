@@ -323,7 +323,9 @@ def natural_result(stdout: str, stderr: str, exit_code: int | None) -> dict:
     usage_by_step = {}
     malformed = False
     denied = bool(_HEADLESS_DENIAL.search(stderr))
-    for line in stdout.splitlines():
+    # Stream-json records are LF-delimited. str.splitlines() also treats valid
+    # JSON characters U+0085/U+2028/U+2029 as record boundaries.
+    for line in stdout.split("\n"):
         if not line.strip():
             continue
         if re.search(r"[\udc80-\udcff]", line):

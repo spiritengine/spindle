@@ -1608,7 +1608,12 @@ def _read_spool_capture_lines(spool_id: str, suffix: str) -> Optional[list]:
             return None
         for _ in range(2):
             try:
-                stream = open(_spool_artifact_path(spool_id, suffix), "r")
+                stream = open(
+                    _spool_artifact_path(spool_id, suffix),
+                    "r",
+                    encoding="utf-8",
+                    errors="surrogateescape",
+                )
             except FileNotFoundError:
                 continue
             break
@@ -2152,6 +2157,8 @@ def _parse_supervisor_negotiation(record: dict) -> tuple[Optional[dict], Optiona
 def _supervisor_compatibility_error(record: Optional[dict], *, harness: Optional[str] = None) -> Optional[str]:
     if not record:
         return "active store supervisor did not publish its compatibility record"
+    if record.get("retired_at"):
+        return "active store supervisor published a retired compatibility record"
 
     required = REQUIRED_SUPERVISOR_CAPABILITIES
     if harness == "antigravity":
@@ -13115,7 +13122,7 @@ DOCTOR_SMOKE_PROMPT = f"Reply with exactly this token and nothing else: {DOCTOR_
 # Harnesses the default smoke will run. Codex and Claude are the established
 # smoke pair; Kimi's external bwrap boundary is exercised by a direct behavioral
 # test, and Gemini still has no enforced read-only tier here.
-DOCTOR_SMOKE_HARNESSES = ("claude-code", "codex")
+DOCTOR_SMOKE_HARNESSES = ("claude-code", "codex", "antigravity")
 
 # Statuses that end a spool, i.e. stop the smoke's poll loop.
 _TERMINAL_SPOOL_STATUSES = {"complete", "error", "killed", "timeout", "abandoned"}

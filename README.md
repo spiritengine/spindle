@@ -359,7 +359,7 @@ completion = respin(spool_id, "Follow up question")
 new_id = completion["spool_id"]
 ```
 
-If Claude reports that the provider session is unavailable or expired, the respin terminates with that provider error.
+If Claude reports that the provider session is unavailable or expired, the respin terminates with that provider error. Antigravity respin is intentionally rejected because its contained history is disposable; start a fresh `spin()` or `spool_retry()` with the original task context.
 The saved transcript remains available for manual reconstruction in a new conversation.
 
 ### Cancel running work

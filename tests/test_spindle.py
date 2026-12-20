@@ -12267,6 +12267,15 @@ class TestCCBgTasks:
         assert "normal agent output line" in result
         assert "background tasks" not in result
 
+    async def test_spool_peek_tolerates_truncated_utf8(self, tmp_path):
+        spool_data = {"id": "peek-truncated", "status": "running", "harness": "antigravity", "prompt": "test"}
+        with patch("spindle.SPINDLE_DIR", tmp_path):
+            _write_spool("peek-truncated", spool_data)
+            _get_output_path("peek-truncated").write_bytes(b"prior output\npartial \xe2\x82")
+            result = await spool_peek.fn("peek-truncated")
+        assert "prior output" in result
+        assert "partial" in result
+
     async def test_spool_peek_adds_bounded_provider_detail_without_changing_status(self, tmp_path):
         spool_data = {
             "id": "peek-provider",
@@ -14067,7 +14076,7 @@ class TestDoctorSmoke:
 
     def test_smoke_is_limited_to_harnesses_with_a_read_only_tier(self):
         """kimi runs --yolo and gemini has no enforced read-only tier: no 'harmless' smoke."""
-        assert spindle.DOCTOR_SMOKE_HARNESSES == ("claude-code", "codex")
+        assert spindle.DOCTOR_SMOKE_HARNESSES == ("claude-code", "codex", "antigravity")
         for harness in ("kimi", "gemini"):
             assert spindle._doctor_smoke_check(harness)["status"] == "skip"
 

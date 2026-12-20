@@ -469,6 +469,10 @@ item in the login collection. The relay answers the CLI's unlock requests for
 that item and its collection locally. This requires an existing unlocked login
 keyring, `gdbus` and `libseccomp.so.2`. Spindle checks the official CLI's login
 status before executing the model command. A failed check fails the launch.
+The nonce and relay are private to the contained launch, but a process that
+the CLI itself approves to run outside its terminal sandbox can read that
+launch's credential runtime and use the shared network. This is why the outer
+Spindle boundary remains in force for readonly, research and shard tiers.
 
 Spindle checks each writable bind in the mounted namespace before executing
 agy. Files must have one hard link. A directory containing a multiply linked
@@ -488,7 +492,8 @@ reported `input_tokens`, `output_tokens`, `thinking_tokens`,
 when the counts are available. If an interrupted run has no final usage,
 Spindle totals the usage from completed assistant steps already captured.
 Inspect captured events with `spindle reap`.
-Contained history is disposable, so Spindle rejects Antigravity respins.
+Contained history is disposable, so Spindle rejects Antigravity respins. Use a
+fresh `spin()` or `spool_retry()` with the original task context instead.
 [Headless output](https://antigravity.google/docs/cli/headless/)
 
 ### Kimi Filesystem Containment
