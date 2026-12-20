@@ -75,4 +75,4 @@ def _isolate_spindle_store(tmp_path, monkeypatch):
     # subprocess mocked there's nothing to monitor. Durable-supervisor contract
     # tests use fresh subprocesses and therefore do not inherit these patches.
     monkeypatch.setattr(spindle, "_monitor_spool", lambda spool_id: None)
-    monkeypatch.setattr(spindle, "_ensure_store_supervisor_locked", lambda: (True, None))
+    monkeypatch.setattr(spindle, "_ensure_store_supervisor_locked", lambda **kwargs: (True, None))

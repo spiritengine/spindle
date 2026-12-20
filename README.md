@@ -39,9 +39,12 @@ MCP server for multi-harness AI agent delegation. Hand a task to an agent (Claud
   - [Codex CLI](https://developers.openai.com/codex/cli/) (`codex`)
   - [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`)
   - [Kimi Code CLI 2.x](https://moonshotai.github.io/kimi-code/) (`~/.kimi-code/bin/kimi` or `kimi` on PATH)
+  - [Google Antigravity CLI](https://antigravity.google/docs/cli/reference/) (`agy` on PATH, personal Google sign-in)
 - Git (for shard/worktree functionality)
 - `bwrap` (bubblewrap), on Linux, for filesystem-contained shards and every
-  non-`full` Kimi launch. Bubblewrap does not exist on macOS: shards there are
+  non-`full` Kimi launch. Antigravity requires it for readonly, research and all
+  shard launches, along with `xdg-dbus-proxy`, `gdbus`, and `libseccomp.so.2`
+  for its private credential runtime. Bubblewrap does not exist on macOS: shards there are
   plain git worktrees with no filesystem containment, and `spindle doctor` says
   so. On macOS, treat `shard` / `careful+shard` as conflict isolation, not a
   sandbox.
@@ -142,7 +145,7 @@ spindle doctor [--smoke] [--json] [--port N]
 spindle status [--port N]
 ```
 
-`spindle spin` takes the same harness names as the `spin` tool: the four
+`spindle spin` takes the same harness names as the `spin` tool: the five
 built-ins plus any lodged profile. An unknown name is an error, not a silent
 fallback to Claude Code.
 
@@ -356,7 +359,7 @@ completion = respin(spool_id, "Follow up question")
 new_id = completion["spool_id"]
 ```
 
-If Claude reports that the provider session is unavailable or expired, the respin terminates with that provider error.
+If Claude reports that the provider session is unavailable or expired, the respin terminates with that provider error. Antigravity respin is intentionally rejected because its contained history is disposable; start a fresh `spin()` or `spool_retry()` with the original task context.
 The saved transcript remains available for manual reconstruction in a new conversation.
 
 ### Cancel running work
@@ -593,6 +596,19 @@ Spindle supports multiple AI agent harnesses, allowing you to choose the best to
 - State defaults to `~/.kimi-code`; override with `KIMI_CODE_HOME` (absolute with shards). `working_dir` is required and becomes process cwd. Bubblewrap is required for contained launches.
 - Use `harness="kimi"`. See [migration and live evidence](docs/KIMI_CODE_2.md) for aliases, permissions, and verification.
 
+**Google Antigravity CLI** uses the official `agy` with personal Google sign-in.
+
+- Use `harness="antigravity"` or `spindle spin --harness antigravity`.
+  The default model is `gemini-4-hydrogen-low` and `helium` selects
+  `gemini-helium-low`. Full catalog slugs such as
+  `gemini-4-neon-high` keep their effort suffix.
+- Spindle starts the embedded CLI with AI credit overages disabled. Each spool
+  records agy's conversation ID and any reported usage. Use a fresh spin or
+  `spool_retry` for another run.
+- `careful` uses Google's auto review. `readonly`, `research` and shards
+  require the Spindle filesystem boundary and a filtered connection to the
+  signed-in account's login keyring. See [Antigravity permissions and runtime](docs/MULTI_HARNESS_GUIDE.md#antigravity-permissions-and-runtime).
+
 The December 18, 2026 audit found no change to Claude's rolling aliases.
 The CLI resolves `sonnet` (default), `opus` and `haiku` to 5.5 and `fable` to 5.2
 on direct Anthropic. Other providers and overrides can differ. Codex dropped
@@ -690,7 +706,7 @@ completion = spin("Quick pass", harness="my-endpoint", model="fast", working_dir
 result = completion["result"]
 ```
 
-Built-in harness names (`claude-code`, `codex`, `gemini`, `kimi`) always win
+Built-in harness names (`claude-code`, `codex`, `gemini`, `kimi`, `antigravity`) always win
 over a same-named profile. `spin_harnesses()` lists lodged profiles alongside
 the built-ins.
 
@@ -730,9 +746,10 @@ respin):
    literal. This keeps 1Password/strongbox an optional convenience — the
    `${ENV}` path needs no external tool.
 
-The same env file is added only to the in-memory child-process environment for
-all built-in harnesses, including Gemini's `GEMINI_API_KEY`, and on respin. Its
-values are not written to spool records or emitted by Spindle.
+The env file supplies in-memory child environments, including Gemini's
+`GEMINI_API_KEY`, and is read again on respin. Antigravity filters the child
+environment to preserve personal Google sign-in. The file's values stay out of
+spool records and Spindle output.
 
 The env file accepts UTF-8 `NAME=value` assignments, one per line (LF or CRLF).
 Blank lines and whole-line comments starting with `#` or `;` are ignored.
@@ -776,7 +793,7 @@ abandonment.
 
 **spin() parameters:**
 - `prompt` (required): The task for the agent
-- `harness` (optional): "claude-code" (default), "codex", "gemini", "kimi", or a lodged profile name (see [Profiles](#profiles))
+- `harness` (optional): "claude-code" (default), "codex", "gemini", "kimi", "antigravity", or a lodged profile name (see [Profiles](#profiles))
 - `working_dir` (required): Project directory for every harness
 - `permission` (optional): "readonly" (alias "manual"), "careful" (default, = auto), "full", "shard", "careful+shard", "research", "research+shard", "auto", "auto+shard" (readonly/manual cannot be combined with shard intent; `auto` variants are Claude-only; other names map to harness-specific enforcement, and Kimi accepts them for compatibility but has no "careful" approval mode)
 - `model` (optional) selects a [harness model](#available-harnesses). Examples include Claude's rolling `sonnet` and pinned `sonnet-5.5`, Codex's rolling `astra` and pinned `6.3-astra` or `6.2-astra`, Gemini's `helium` or `4-helium`, and Kimi Code's `k3.1`. Use `spin_harnesses()` for all aliases. Kimi requires one of six registered subscription IDs after alias resolution.

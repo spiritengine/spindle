@@ -6066,9 +6066,9 @@ class TestSpinHarnesses:
     """Test the spin_harnesses discovery tool."""
 
     def test_returns_all_harnesses(self):
-        """spin_harnesses should list all four harnesses."""
+        """spin_harnesses should list all five harnesses."""
         result = _get_harnesses()
-        assert set(result.keys()) == {"claude-code", "codex", "gemini", "kimi"}
+        assert set(result.keys()) == {"claude-code", "codex", "gemini", "kimi", "antigravity"}
 
     def test_each_harness_has_required_keys(self):
         """Each harness entry should have models, default_model, and requires."""
@@ -12267,6 +12267,15 @@ class TestCCBgTasks:
         assert "normal agent output line" in result
         assert "background tasks" not in result
 
+    async def test_spool_peek_tolerates_truncated_utf8(self, tmp_path):
+        spool_data = {"id": "peek-truncated", "status": "running", "harness": "antigravity", "prompt": "test"}
+        with patch("spindle.SPINDLE_DIR", tmp_path):
+            _write_spool("peek-truncated", spool_data)
+            _get_output_path("peek-truncated").write_bytes(b"prior output\npartial \xe2\x82")
+            result = await spool_peek.fn("peek-truncated")
+        assert "prior output" in result
+        assert "partial" in result
+
     async def test_spool_peek_adds_bounded_provider_detail_without_changing_status(self, tmp_path):
         spool_data = {
             "id": "peek-provider",
@@ -13957,6 +13966,13 @@ class TestDoctorStorage:
 
 
 class TestDoctorHarnesses:
+    def test_reports_all_five_detected_harnesses(self, monkeypatch):
+        monkeypatch.setattr(spindle, "_probe_command", lambda cmd: (f"/bin/{cmd}", "1.0"))
+        monkeypatch.setattr(spindle, "_discover_profiles", lambda: {})
+        result = spindle._doctor_harness_check()
+        assert result["detail"].startswith("5 of 5 harness CLIs detected:")
+        assert set(result["data"]["detected"]) == spindle.BUILTIN_HARNESSES
+
     def test_no_harness_is_a_failure(self, monkeypatch):
         monkeypatch.setattr(spindle, "_probe_command", lambda cmd, timeout=5.0: (None, None))
         monkeypatch.setattr(spindle, "_discover_profiles", lambda: {})
@@ -14019,6 +14035,18 @@ class TestDoctorSmoke:
     def _no_finalize(self, monkeypatch):
         monkeypatch.setattr(spindle, "_check_and_finalize_spool", lambda spool_id: True)
 
+    def test_antigravity_dispatches_to_antigravity_launcher(self, monkeypatch, tmp_path):
+        calls = []
+        monkeypatch.setattr(
+            spindle,
+            "_antigravity_spin_sync",
+            lambda *args, **kwargs: calls.append((args, kwargs)) or "agy-smoke",
+        )
+        monkeypatch.setattr(spindle, "_spin_sync", lambda *args, **kwargs: pytest.fail("used Claude launcher"))
+        result = spindle._doctor_smoke_spin("antigravity", str(tmp_path), None, 5)
+        assert result == "agy-smoke"
+        assert calls and calls[0][1]["permission"] == "readonly"
+
     def test_token_match_is_ok(self, monkeypatch):
         self._no_finalize(monkeypatch)
         self._seed("smoke001", "complete", spindle.DOCTOR_SMOKE_TOKEN)
@@ -14060,7 +14088,7 @@ class TestDoctorSmoke:
 
     def test_smoke_is_limited_to_harnesses_with_a_read_only_tier(self):
         """kimi runs --yolo and gemini has no enforced read-only tier: no 'harmless' smoke."""
-        assert spindle.DOCTOR_SMOKE_HARNESSES == ("claude-code", "codex")
+        assert spindle.DOCTOR_SMOKE_HARNESSES == ("claude-code", "codex", "antigravity")
         for harness in ("kimi", "gemini"):
             assert spindle._doctor_smoke_check(harness)["status"] == "skip"
 
