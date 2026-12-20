@@ -4363,9 +4363,14 @@ class TestGeminiHarness:
         assert "-m" in captured_cmd
         assert "gemini-2.5-pro" in captured_cmd
 
-    def test_gemini_spin_system_prompt_prepended(self, tmp_path):
+    @pytest.mark.parametrize("shard", [False, True], ids=["unsharded", "shard"])
+    def test_gemini_spin_system_prompt_prepended(self, tmp_path, monkeypatch, shard):
         """System prompt should be prepended to the prompt."""
         captured_cmd = []
+        if shard:
+            shard_info = {"worktree_path": str(tmp_path), "shard_id": "gemini-test-shard"}
+            monkeypatch.setattr(spindle, "_detect_existing_shard", lambda _: shard_info)
+            monkeypatch.setattr(spindle, "_has_skein", lambda _: True)
 
         def fake_spawn(spool_id, cmd, cwd, env=None):
             captured_cmd.extend(cmd)
@@ -4382,6 +4387,7 @@ class TestGeminiHarness:
                         timeout=None,
                         tags=None,
                         env=None,
+                        shard=shard,
                     )
 
         # The prompt passed to -p should contain both system prompt and user prompt
@@ -4389,6 +4395,9 @@ class TestGeminiHarness:
         combined = captured_cmd[p_idx + 1]
         assert "You are a math tutor" in combined
         assert "What is 2+2?" in combined
+        if shard:
+            assert "2. Then: skein --agent NAME ready, using the name ignite printed" in combined
+            assert "3. Retire: skein --agent NAME torch && skein --agent NAME complete" in combined
 
     def test_gemini_spin_passes_env(self, tmp_path):
         """Gemini spin should pass env to _spawn_detached."""
@@ -7349,7 +7358,8 @@ class TestShardSpawnPreamblesAndCodexCd:
         cmd = captured_cmd[0]
         prompt = _claude_prompt_from_cmd(cmd)
         assert "skein ready --name" not in prompt
-        assert "2. Then: skein ready" in prompt
+        assert "2. Then: skein --agent NAME ready, using the name ignite printed" in prompt
+        assert "3. Retire: skein --agent NAME torch && skein --agent NAME complete" in prompt
 
     @_codex_shard_sandbox_starts()
     def test_codex_spin_sync_adds_cd_and_omits_ready_name_flag(self, tmp_path):
@@ -7386,7 +7396,8 @@ class TestShardSpawnPreamblesAndCodexCd:
         assert cmd[cd_idx + 1] == str(fake_shard_path)
         prompt = cmd[-1]
         assert "skein ready --name" not in prompt
-        assert "2. Then: skein ready" in prompt
+        assert "2. Then: skein --agent NAME ready, using the name ignite printed" in prompt
+        assert "3. Retire: skein --agent NAME torch && skein --agent NAME complete" in prompt
 
     @_codex_shard_sandbox_starts()
     def test_codex_spin_sync_wraps_in_bwrap_for_shard(self, tmp_path):

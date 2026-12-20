@@ -6450,13 +6450,13 @@ def _spin_sync(
 
 Before starting work, orient yourself with SKEIN:
 1. Run: skein ignite --message "{prompt[:100]}..."
-2. Then: skein ready
+2. Then: skein --agent NAME ready, using the name ignite printed
 
 After completing work:
 1. Commit: git add -A && git commit -m "Your commit message"
 2. Tender: skein shard tender {worktree_name} --summary "What you did" --confidence N
    (confidence 1-10: 10=safe/isolated, 5=needs review, 1=risky)
-3. Retire: skein torch && skein complete
+3. Retire: skein --agent NAME torch && skein --agent NAME complete
 
 Your task:
 """
@@ -11244,13 +11244,13 @@ def _codex_spin_sync(
 
 Before starting work, orient yourself with SKEIN:
 1. Run: skein ignite --message "{prompt[:100]}..."
-2. Then: skein ready
+2. Then: skein --agent NAME ready, using the name ignite printed
 
 After completing work:
 1. Commit: git add -A && git commit -m "Your commit message"
 2. Tender: skein shard tender {worktree_name} --summary "What you did" --confidence N
    (confidence 1-10: 10=safe/isolated, 5=needs review, 1=risky)
-3. Retire: skein torch && skein complete
+3. Retire: skein --agent NAME torch && skein --agent NAME complete
 
 Your task:
 """
@@ -12396,13 +12396,13 @@ def _gemini_spin_sync(
 
 Before starting work, orient yourself with SKEIN:
 1. Run: skein ignite --message "{prompt[:100]}..."
-2. Then: skein ready
+2. Then: skein --agent NAME ready, using the name ignite printed
 
 After completing work:
 1. Commit: git add -A && git commit -m "Your commit message"
 2. Tender: skein shard tender {worktree_name} --summary "What you did" --confidence N
    (confidence 1-10: 10=safe/isolated, 5=needs review, 1=risky)
-3. Retire: skein torch && skein complete
+3. Retire: skein --agent NAME torch && skein --agent NAME complete
 
 Your task:
 """
