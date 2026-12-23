@@ -7572,12 +7572,16 @@ def _respin_parked_state(original_spool: dict, force_rebuild: bool = False) -> T
     return [], transcript_text
 
 
-def _respin_prompt(spool: Optional[dict], prompt: str) -> tuple[str, Optional[str]]:
-    """Add the SKEIN reminder to harness input, leaving the stored prompt alone."""
+def _respin_prompt(spool: Optional[dict], prompt: str, *, rebuilt: bool = False) -> tuple[str, Optional[str]]:
+    """Add the SKEIN reminder to harness input, leaving the stored prompt alone.
+
+    A rebuilt session sees only the last turn's transcript, which may not show
+    its name. It gets the sentence that is true with or without one.
+    """
     if not spool or not spool.get("shard") or spool.get("skeinless"):
         return prompt, None
     if spool.get("skein_kickoff") is True:
-        reminder = _SKEIN_CONTINUATION
+        reminder = _SKEIN_LEGACY_CONTINUATION if rebuilt else _SKEIN_CONTINUATION
     elif spool.get("skein_kickoff") is False:
         return prompt, None
     elif spool.get("skein_name_reminder") == "conditional":
@@ -7592,7 +7596,7 @@ def _respin_prompt(spool: Optional[dict], prompt: str) -> tuple[str, Optional[st
 
 def _record_skein_reminder(spool: dict, source: dict, reminder_kind: Optional[str]) -> None:
     """Carry the decision through respins without assigning a name to an older spool."""
-    if "skein_kickoff" in source:
+    if "skein_kickoff" in source and reminder_kind != "conditional":
         spool["skein_kickoff"] = source["skein_kickoff"]
     if reminder_kind:
         spool["skein_name_reminder"] = reminder_kind
@@ -7747,7 +7751,7 @@ def _respin_sync(handle: str, prompt: str, rebuild: bool = False) -> str:
                 ),
             )
             cmd_flags = []
-        effective_prompt, reminder_kind = _respin_prompt(original_spool, effective_prompt)
+        effective_prompt, reminder_kind = _respin_prompt(original_spool, effective_prompt, rebuilt=bool(parked_tasks))
         prompt_path = None
         if parked_tasks or reminder_kind:
             try:

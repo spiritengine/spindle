@@ -188,10 +188,15 @@ async def test_claude_rebuild_strips_replayed_reminder_once(reminder, launches, 
     path.write_text(json.dumps({"type": "user", "message": {"content": launches[continued][1]}}))
     rebuilt = spindle._respin_sync(continued, FOLLOW_UP, rebuild=True)
     prompt = launches[rebuilt][1]
-    assert prompt.startswith(reminder + "\n\n")
-    assert prompt.count(reminder) == 1
+    # The last turn's transcript may not show the name, so never claim one.
+    assert prompt.startswith(OLDER_REMINDER + "\n\n")
+    assert prompt.count(OLDER_REMINDER) == 1
+    assert REMINDER not in prompt
     assert "[user] look at this" in prompt
     assert prompt.endswith(FOLLOW_UP)
+    finish(rebuilt)
+    after = spindle._respin_sync(rebuilt, FOLLOW_UP)
+    assert launches[after][1] == OLDER_REMINDER + "\n\n" + FOLLOW_UP
 
 
 @pytest.mark.parametrize("oversized", [True, False])
