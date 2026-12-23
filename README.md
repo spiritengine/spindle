@@ -359,6 +359,17 @@ completion = respin(spool_id, "Follow up question")
 new_id = completion["spool_id"]
 ```
 
+Claude Code, Codex and Gemini shard sessions that received SKEIN ignition
+instructions keep the same agent name across respins, even after retirement.
+Spindle adds a reminder to the harness input and leaves the stored prompt
+unchanged. For older shard spools without a recorded kickoff decision, it uses
+a conditional reminder when the project has SKEIN and the spool is not marked
+`skeinless`. A Claude session rebuilt from
+its transcript gets the conditional reminder too. That decision is carried into
+later respins. The reminder comes first, so a slash command sent as a respin to
+such a session is read as text. `spool_retry` starts
+a new session and applies the usual first-spin instructions.
+
 If Claude reports that the provider session is unavailable or expired, the respin terminates with that provider error. Antigravity respin is intentionally rejected because its contained history is disposable; start a fresh `spin()` or `spool_retry()` with the original task context.
 The saved transcript remains available for manual reconstruction in a new conversation.
 

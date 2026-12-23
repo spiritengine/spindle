@@ -5812,6 +5812,7 @@ class TestKimiHarness:
             spool = _read_spool(spool_id)
 
         assert captured["cwd"] == str(worktree.resolve())
+        assert captured["cmd"][captured["cmd"].index("-p") + 1] == "Continue"
         assert captured["cmd"][4] == "/usr/bin/bwrap"
         assert captured["cmd"][captured["cmd"].index("--chdir") + 1] == str(worktree.resolve())
         assert captured["env"]["HOME"] == str(fake_home)

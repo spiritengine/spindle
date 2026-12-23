@@ -5756,7 +5756,17 @@ def _truncate_for_transcript(text: str, limit: int) -> str:
     return text[:limit] + f"\n[... truncated, {len(text) - limit} chars omitted]"
 
 
-def _sanitize_claude_transcript(transcript_text: str) -> str:
+_SKEIN_CONTINUATION = (
+    "This continues your earlier session. Keep your SKEIN name; "
+    "do not ignite, torch or complete again unless asked.\n\n"
+)
+_SKEIN_LEGACY_CONTINUATION = (
+    "This continues your earlier session. If you already have a SKEIN name from it, "
+    "keep that name; do not ignite, torch or complete again unless asked.\n\n"
+)
+
+
+def _sanitize_claude_transcript(transcript_text: str, *, previous_reminder: Optional[str] = None) -> str:
     """Render a saved Claude transcript as readable conversation prose.
 
     Keeps user messages, assistant prose, tool calls, and tool output. Strips
@@ -5804,6 +5814,11 @@ def _sanitize_claude_transcript(transcript_text: str) -> str:
                     )
         elif etype == "user":
             for channel, text in _claude_driver.iter_user_texts(ev):
+                if previous_reminder and channel == "plain":
+                    # The stream driver replays our previous turn's input.
+                    # The rebuilt turn gets its own reminder at the very top.
+                    text = text.removeprefix(previous_reminder)
+                    previous_reminder = None
                 cleaned = _claude_driver.strip_control_blocks(text).strip()
                 if not cleaned:
                     continue
@@ -5817,7 +5832,11 @@ def _sanitize_claude_transcript(transcript_text: str) -> str:
 
 
 def _build_transcript_continuation_prompt(
-    transcript_text: str, new_message: str, abandoned_tasks: Optional[list] = None
+    transcript_text: str,
+    new_message: str,
+    abandoned_tasks: Optional[list] = None,
+    *,
+    previous_reminder: Optional[str] = None,
 ) -> str:
     """Build the fresh-session prompt that continues a saved conversation.
 
@@ -5828,7 +5847,7 @@ def _build_transcript_continuation_prompt(
     parts = [
         "Previous conversation transcript (sanitized: provider control notifications were removed):",
         "",
-        _sanitize_claude_transcript(transcript_text),
+        _sanitize_claude_transcript(transcript_text, previous_reminder=previous_reminder),
         "",
     ]
     if abandoned_tasks:
@@ -6322,6 +6341,46 @@ if os.environ.get(SUPERVISOR_IMPORT_GUARD) != "1":
     _run_store_maintenance(cleanup=True)
 
 
+def _shard_preamble(
+    prompt: str, spool_id: str, working_dir: str, shard_info: Optional[dict], skeinless: bool, omit: bool
+) -> tuple[str, bool]:
+    """Return the instructions and whether this session gets a SKEIN name."""
+    if not shard_info or omit:
+        return "", False
+    if skeinless or not _has_skein(working_dir):
+        return (
+            """You are working in an isolated SHARD worktree.
+
+After completing work:
+1. Commit: git add -A && git commit -m "Your commit message"
+
+Your task:
+""",
+            False,
+        )
+
+    worktree_name = shard_info.get("shard_id", spool_id)
+    return (
+        f"""You are working in an isolated SHARD worktree.
+
+Before starting work, orient yourself with SKEIN:
+1. Run: skein ignite --message "{prompt[:100]}..."
+2. Then: skein --agent NAME ready, using the name ignite printed
+
+After completing work:
+1. Commit: git add -A && git commit -m "Your commit message"
+2. Tender: skein shard tender {worktree_name} --summary "What you did" --confidence N
+   (confidence 1-10: 10=safe/isolated, 5=needs review, 1=risky)
+3. Retire: skein --agent NAME torch && skein --agent NAME complete
+
+If this session is continued later, do not ignite again. Keep using the same name, even though it is retired.
+
+Your task:
+""",
+        True,
+    )
+
+
 def _spin_sync(
     prompt: str,
     permission: Optional[str],
@@ -6443,34 +6502,10 @@ def _spin_sync(
 
     omit_shard_commit_preamble = _research_omits_shard_commit_preamble(research_target_info)
 
-    if _has_skein(working_dir) and shard_info and not skeinless and not omit_shard_commit_preamble:
-        # Prepend SKEIN ignition instructions to the prompt
-        worktree_name = shard_info.get("shard_id", spool_id)
-        skein_preamble = f"""You are working in an isolated SHARD worktree.
-
-Before starting work, orient yourself with SKEIN:
-1. Run: skein ignite --message "{prompt[:100]}..."
-2. Then: skein --agent NAME ready, using the name ignite printed
-
-After completing work:
-1. Commit: git add -A && git commit -m "Your commit message"
-2. Tender: skein shard tender {worktree_name} --summary "What you did" --confidence N
-   (confidence 1-10: 10=safe/isolated, 5=needs review, 1=risky)
-3. Retire: skein --agent NAME torch && skein --agent NAME complete
-
-Your task:
-"""
-        effective_prompt = skein_preamble + effective_prompt
-    elif shard_info and not omit_shard_commit_preamble:
-        # Non-SKEIN shard - still need commit instructions
-        shard_preamble = """You are working in an isolated SHARD worktree.
-
-After completing work:
-1. Commit: git add -A && git commit -m "Your commit message"
-
-Your task:
-"""
-        effective_prompt = shard_preamble + effective_prompt
+    preamble, skein_kickoff = _shard_preamble(
+        prompt, spool_id, working_dir, shard_info, skeinless, omit_shard_commit_preamble
+    )
+    effective_prompt = preamble + effective_prompt
 
     claude_flags = []
 
@@ -6589,6 +6624,8 @@ Your task:
         "id": spool_id,
         "status": "pending",
         "prompt": prompt,
+        "skein_kickoff": skein_kickoff,
+        "skeinless": skeinless,
         "result": None,
         "session_id": None,
         "working_dir": cwd,
@@ -7535,6 +7572,36 @@ def _respin_parked_state(original_spool: dict, force_rebuild: bool = False) -> T
     return [], transcript_text
 
 
+def _respin_prompt(spool: Optional[dict], prompt: str, *, rebuilt: bool = False) -> tuple[str, Optional[str]]:
+    """Add the SKEIN reminder to harness input, leaving the stored prompt alone.
+
+    A rebuilt session sees only the last turn's transcript, which may not show
+    its name. It gets the sentence that is true with or without one.
+    """
+    if not spool or not spool.get("shard") or spool.get("skeinless"):
+        return prompt, None
+    if spool.get("skein_kickoff") is True:
+        reminder = _SKEIN_LEGACY_CONTINUATION if rebuilt else _SKEIN_CONTINUATION
+    elif spool.get("skein_kickoff") is False:
+        return prompt, None
+    elif spool.get("skein_name_reminder") == "conditional":
+        reminder = _SKEIN_LEGACY_CONTINUATION
+    else:
+        working_dir = spool.get("working_dir") or spool["shard"].get("worktree_path")
+        if not working_dir or not _has_skein(working_dir):
+            return prompt, None
+        reminder = _SKEIN_LEGACY_CONTINUATION
+    return reminder + prompt, "conditional" if reminder == _SKEIN_LEGACY_CONTINUATION else "certain"
+
+
+def _record_skein_reminder(spool: dict, source: dict, reminder_kind: Optional[str]) -> None:
+    """Carry the decision through respins without assigning a name to an older spool."""
+    if "skein_kickoff" in source and reminder_kind != "conditional":
+        spool["skein_kickoff"] = source["skein_kickoff"]
+    if reminder_kind:
+        spool["skein_name_reminder"] = reminder_kind
+
+
 def _respin_sync(handle: str, prompt: str, rebuild: bool = False) -> str:
     """Synchronous implementation of respin - auto-detects harness.
 
@@ -7663,7 +7730,8 @@ def _respin_sync(handle: str, prompt: str, rebuild: bool = False) -> str:
 
         # Slot reserved via spool creation - continue with setup
 
-        prompt_path = None
+        effective_prompt = prompt
+        cmd_flags = ["--resume", session_id]
         if parked_tasks:
             # Fresh session continuing the sanitized transcript; old background
             # tasks are stated dead so the model doesn't wait on them. The
@@ -7671,19 +7739,28 @@ def _respin_sync(handle: str, prompt: str, rebuild: bool = False) -> str:
             # exceed the 128KiB per-argv limit, in which case it is delivered
             # by file instead of argv (fell round 2, finding-20260724-xvo0).
             effective_prompt = _build_transcript_continuation_prompt(
-                parked_transcript, prompt, abandoned_tasks=parked_tasks
+                parked_transcript,
+                prompt,
+                abandoned_tasks=parked_tasks,
+                previous_reminder=(
+                    _SKEIN_LEGACY_CONTINUATION
+                    if original_spool.get("skein_name_reminder") == "conditional"
+                    else _SKEIN_CONTINUATION
+                    if original_spool.get("skein_name_reminder") == "certain"
+                    else None
+                ),
             )
             cmd_flags = []
+        effective_prompt, reminder_kind = _respin_prompt(original_spool, effective_prompt, rebuilt=bool(parked_tasks))
+        prompt_path = None
+        if parked_tasks or reminder_kind:
             try:
                 prompt_path = _prompt_file_if_oversized(spool_id, effective_prompt)
             except IOError as exc:
-                _record_pre_spawn_failure(spool_id, f"could not write rebuild prompt: {exc}")
-                return f"Error: could not write rebuild prompt: {exc}"
-        else:
-            # Ask the provider to resume the recorded session. If the provider
-            # no longer has it, this respin terminates with that honest error.
-            effective_prompt = prompt
-            cmd_flags = ["--resume", session_id]
+                action = "rebuild" if parked_tasks else "resume"
+                error = f"could not write {action} prompt: {exc}"
+                _record_pre_spawn_failure(spool_id, error)
+                return f"Error: {error}"
 
         # A bare `claude --resume` sets NEITHER --permission-mode NOR --allowedTools,
         # so a resumed spool silently changes capability from the original spin (a
@@ -7758,6 +7835,7 @@ def _respin_sync(handle: str, prompt: str, rebuild: bool = False) -> str:
                 if parked_tasks
                 else f"Continue {session_id}: {prompt}"
             ),
+            "skeinless": bool(original_spool.get("skeinless")),
             "result": None,
             # Parked recovery starts a fresh session; its id is unknown until
             # the CLI's result event and is filled in at finalization.
@@ -7783,6 +7861,7 @@ def _respin_sync(handle: str, prompt: str, rebuild: bool = False) -> str:
         if parked_tasks:
             spool["parked_recovery_of"] = original_spool["id"]
             spool["abandoned_background_tasks"] = parked_tasks
+        _record_skein_reminder(spool, original_spool, reminder_kind)
 
         startup_error = _start_spool_process(spool, cmd, cwd, spawn_env, stdin_path=spawn_stdin)
         if startup_error:
@@ -8582,6 +8661,7 @@ async def spool_retry(spool_id: str) -> str:
             spool.get("env"),
             shard=bool(spool.get("shard")),
             base_branch=retry_base_branch,
+            skeinless=bool(spool.get("skeinless")),
             # Carry the research target + permission so a retried research/file spool
             # keeps its --add-dir grant and target preamble (the sandbox tier already
             # survives via the stored `sandbox` above). Without these a retry runs a
@@ -8599,6 +8679,7 @@ async def spool_retry(spool_id: str) -> str:
             retry_timeout,
             tags_str,
             spool.get("env"),
+            skeinless=bool(spool.get("skeinless")),
         )
     elif harness_lower in {"kimi", "antigravity"}:
         launch = _antigravity_spin_sync if harness_lower == "antigravity" else _kimi_spin_sync
@@ -8646,7 +8727,7 @@ async def spool_retry(spool_id: str) -> str:
             tags_str,  # tags
             retry_model,  # model
             retry_timeout,  # timeout
-            False,  # skeinless
+            bool(spool.get("skeinless")),
             caller_env,  # env (persisted; caller-only, no secrets)
             retry_base_branch,  # base_branch
             extra_args=profile_extra_args,
@@ -11237,33 +11318,10 @@ def _codex_spin_sync(
 
     omit_shard_commit_preamble = research_profile or _research_omits_shard_commit_preamble(research_target_info)
 
-    if shard_info and not omit_shard_commit_preamble:
-        if _has_skein(working_dir) and not skeinless:
-            worktree_name = shard_info.get("shard_id", spool_id)
-            skein_preamble = f"""You are working in an isolated SHARD worktree.
-
-Before starting work, orient yourself with SKEIN:
-1. Run: skein ignite --message "{prompt[:100]}..."
-2. Then: skein --agent NAME ready, using the name ignite printed
-
-After completing work:
-1. Commit: git add -A && git commit -m "Your commit message"
-2. Tender: skein shard tender {worktree_name} --summary "What you did" --confidence N
-   (confidence 1-10: 10=safe/isolated, 5=needs review, 1=risky)
-3. Retire: skein --agent NAME torch && skein --agent NAME complete
-
-Your task:
-"""
-            effective_prompt = skein_preamble + effective_prompt
-        else:
-            shard_preamble = """You are working in an isolated SHARD worktree.
-
-After completing work:
-1. Commit: git add -A && git commit -m "Your commit message"
-
-Your task:
-"""
-            effective_prompt = shard_preamble + effective_prompt
+    preamble, skein_kickoff = _shard_preamble(
+        prompt, spool_id, working_dir, shard_info, skeinless, omit_shard_commit_preamble
+    )
+    effective_prompt = preamble + effective_prompt
 
     # Build codex exec command.
     #
@@ -11341,6 +11399,8 @@ Your task:
         "id": spool_id,
         "status": "pending",
         "prompt": prompt,
+        "skein_kickoff": skein_kickoff,
+        "skeinless": skeinless,
         "result": None,
         "session_id": None,  # Will be extracted from output
         "working_dir": cwd,
@@ -11416,8 +11476,8 @@ def _codex_unspool_sync(spool_id: str) -> str:
 def _codex_respin_sync(session_id: str, prompt: str, original_spool: Optional[dict] = None) -> str:
     """Synchronous implementation of codex_respin - continue a Codex session.
 
-    ``original_spool`` is the record respin resolved; it is used when no live
-    spool carries the session (an archived original).
+    Use the live session record for launch settings as before. The resolved
+    source spool carries the kickoff decision for this caller's continuation.
     """
     # Generate spool ID
     spool_id = "codex-" + str(uuid.uuid4())[:8]
@@ -11425,7 +11485,9 @@ def _codex_respin_sync(session_id: str, prompt: str, original_spool: Optional[di
     # Resolve every input to restrictive sandbox admission from the source
     # before reserving. A refusal can then publish only its create-only terminal
     # record; it never creates pending ownership or consumes capacity.
-    original_spool = _find_spool_by_session(session_id) or original_spool
+    live_spool = _find_spool_by_session(session_id)
+    prompt_source = original_spool or live_spool
+    original_spool = live_spool or original_spool
     respin_timeout, timeout_disabled = _replay_launch_timeout(original_spool or {})
 
     # Continue at the tier the session was spun with — a respin must not widen it.
@@ -11507,7 +11569,8 @@ def _codex_respin_sync(session_id: str, prompt: str, original_spool: Optional[di
     # workspace-write tier. See the note in _codex_spin_sync.
 
     # The prompt is passed as additional argument to resume
-    codex_cmd.append(prompt)
+    effective_prompt, reminder_kind = _respin_prompt(prompt_source, prompt)
+    codex_cmd.append(effective_prompt)
 
     # Wrap in bwrap sandbox for shards - worktree writable, rest read-only.
     # Codex's own bubblewrap sandbox nests inside this one, so both layers run as
@@ -11530,6 +11593,7 @@ def _codex_respin_sync(session_id: str, prompt: str, original_spool: Optional[di
         "id": spool_id,
         "status": "pending",
         "prompt": f"Continue {session_id}: {prompt}",
+        "skeinless": bool((prompt_source or {}).get("skeinless")),
         "result": None,
         "session_id": session_id,
         "working_dir": working_dir,
@@ -11553,6 +11617,8 @@ def _codex_respin_sync(session_id: str, prompt: str, original_spool: Optional[di
         "error": None,
         "harness": "codex",
     }
+    if prompt_source:
+        _record_skein_reminder(spool, prompt_source, reminder_kind)
 
     # Fail closed inside a shard, as on a fresh spin: the worktree, its git metadata or codex
     # itself may have changed since the session was spun.
@@ -12389,33 +12455,15 @@ def _gemini_spin_sync(
     if research_target_info:
         effective_prompt = _research_target_preamble(research_target_info) + prompt
 
-    if shard_info and not _research_omits_shard_commit_preamble(research_target_info):
-        if _has_skein(working_dir) and not skeinless:
-            worktree_name = shard_info.get("shard_id", spool_id)
-            skein_preamble = f"""You are working in an isolated SHARD worktree.
-
-Before starting work, orient yourself with SKEIN:
-1. Run: skein ignite --message "{prompt[:100]}..."
-2. Then: skein --agent NAME ready, using the name ignite printed
-
-After completing work:
-1. Commit: git add -A && git commit -m "Your commit message"
-2. Tender: skein shard tender {worktree_name} --summary "What you did" --confidence N
-   (confidence 1-10: 10=safe/isolated, 5=needs review, 1=risky)
-3. Retire: skein --agent NAME torch && skein --agent NAME complete
-
-Your task:
-"""
-            effective_prompt = skein_preamble + effective_prompt
-        else:
-            shard_preamble = """You are working in an isolated SHARD worktree.
-
-After completing work:
-1. Commit: git add -A && git commit -m "Your commit message"
-
-Your task:
-"""
-            effective_prompt = shard_preamble + effective_prompt
+    preamble, skein_kickoff = _shard_preamble(
+        prompt,
+        spool_id,
+        working_dir,
+        shard_info,
+        skeinless,
+        _research_omits_shard_commit_preamble(research_target_info),
+    )
+    effective_prompt = preamble + effective_prompt
 
     # Build gemini command: headless mode with sandbox and JSON output.
     #
@@ -12465,6 +12513,8 @@ Your task:
         "id": spool_id,
         "status": "pending",
         "prompt": prompt,
+        "skein_kickoff": skein_kickoff,
+        "skeinless": skeinless,
         "result": None,
         "session_id": None,
         "working_dir": working_dir,
@@ -12514,7 +12564,8 @@ def _gemini_respin_sync(session_id: str, prompt: str, original_spool: dict) -> s
         return error_msg
 
     # Build gemini resume command
-    gemini_cmd = ["gemini", "--resume", session_id, "-p", prompt, "-y", "-o", "json"]
+    effective_prompt, reminder_kind = _respin_prompt(original_spool, prompt)
+    gemini_cmd = ["gemini", "--resume", session_id, "-p", effective_prompt, "-y", "-o", "json"]
 
     # Use model from original spool if set
     model = original_spool.get("model")
@@ -12528,6 +12579,7 @@ def _gemini_respin_sync(session_id: str, prompt: str, original_spool: dict) -> s
         "id": spool_id,
         "status": "pending",
         "prompt": f"Continue {session_id}: {prompt}",
+        "skeinless": bool(original_spool.get("skeinless")),
         "result": None,
         "session_id": session_id,
         "working_dir": working_dir,
@@ -12543,6 +12595,7 @@ def _gemini_respin_sync(session_id: str, prompt: str, original_spool: dict) -> s
         "error": None,
         "harness": "gemini",
     }
+    _record_skein_reminder(spool, original_spool, reminder_kind)
 
     startup_error = _start_spool_process(spool, gemini_cmd, working_dir, env)
     if startup_error:
