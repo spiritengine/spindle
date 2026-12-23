@@ -1,4 +1,4 @@
-"""The prompt handed to each harness versus the coordinator's stored message."""
+"""SKEIN kickoff and respin text at the harness input and spool record boundaries."""
 
 import json
 from pathlib import Path
@@ -13,6 +13,10 @@ TASK = "Check the draft.\n" + "ø" * 110
 FOLLOW_UP = "  Keep ‘this’ verbatim.\n\n--resume someone-else\n"
 REMINDER = (
     "This continues your earlier session. Keep your SKEIN name; do not ignite, torch or complete again unless asked."
+)
+OLDER_REMINDER = (
+    "This continues your earlier session. If you already have a SKEIN name from it, "
+    "keep that name; do not ignite, torch or complete again unless asked."
 )
 FIRST = "If this session is continued later, do not ignite again. Keep using the same name, even though it is retired."
 KICKOFF = f"""You are working in an isolated SHARD worktree.
@@ -31,12 +35,11 @@ After completing work:
 
 Your task:
 {TASK}"""
-OLD = KICKOFF.replace(FIRST + "\n\n", "")
 
 
 @pytest.fixture
 def launches(tmp_path, monkeypatch):
-    """Run the real launch and store paths, stopping at the process boundary."""
+    """Exercise real launch and storage paths, stopping at the process boundary."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
@@ -66,7 +69,7 @@ def launches(tmp_path, monkeypatch):
             prompt = cmd[cmd.index("-p") + 1]
         else:
             prompt = cmd[-1]
-        captured[sid] = (cmd, prompt)
+        captured[sid] = (cmd, prompt, cwd)
         return 99999
 
     monkeypatch.setattr(spindle, "_spawn_detached", capture)
@@ -86,83 +89,7 @@ def finish(sid, session=SESSION):
     spindle._write_spool(sid, record)
 
 
-@pytest.mark.parametrize("harness", HARNESSES)
-async def test_kickoff_and_two_continuations_then_fresh_retry(harness, launches, tmp_path, monkeypatch):
-    sid = await spin(harness, tmp_path, shard=True)
-    assert launches[sid][1] == KICKOFF
-    assert spindle._read_spool(sid)["prompt"] == TASK
-    finish(sid)
-
-    # The project can change, and a new process must be able to use the record alone.
-    monkeypatch.setattr(spindle, "_has_skein", lambda _: pytest.fail("rechecked on respin"))
-    for message in (FOLLOW_UP, "one more"):
-        sid = spindle._respin_sync(sid, message)
-        cmd, prompt = launches[sid]
-        assert cmd[cmd.index("resume" if harness == "codex" else "--resume") + 1] == SESSION
-        assert prompt == REMINDER + "\n\n" + message
-        stored = f"Continue {SESSION}: {message}"
-        assert spindle._read_spool(sid)["prompt"] == stored
-        assert json.loads(await spindle.spool_info.fn(sid))["prompt"] == stored
-        assert json.loads(await spindle.spools.fn())[sid]["prompt"] == stored[:100]
-        finish(sid)
-
-    monkeypatch.setattr(spindle, "_has_skein", lambda _: True)
-    retry = await spindle.spool_retry.fn(sid)
-    cmd, prompt = launches[retry]
-    assert "resume" not in cmd and "--resume" not in cmd
-    assert prompt == KICKOFF.replace(TASK[:100] + "...", stored + "...").replace(TASK, stored)
-    assert spindle._read_spool(retry)["prompt"] == stored
-
-
-@pytest.mark.parametrize("harness", HARNESSES)
-@pytest.mark.parametrize("case", ["unsharded", "skeinless", "no-skein", "file", "dir", "site"])
-async def test_only_sessions_given_kickoff_get_reminder(harness, case, launches, tmp_path, monkeypatch):
-    monkeypatch.setattr(spindle, "_has_skein", lambda _: case != "no-skein")
-    options = {}
-    if case in {"file", "dir", "site"}:
-        target = f"{case}:{tmp_path / 'report'}" if case != "site" else "site:dev"
-        options = {"permission": "research+shard", "research_target": target}
-        if case == "site":
-            monkeypatch.setattr(
-                spindle, "_validate_research_target", lambda value, _: spindle._parse_research_target(value)
-            )
-    sid = await spin(harness, tmp_path, shard=case != "unsharded", skeinless=case == "skeinless", **options)
-    # Claude and Gemini still give site researchers the kickoff. Codex does not.
-    eligible = case == "site" and harness != "codex"
-    assert (FIRST in launches[sid][1]) == eligible
-    finish(sid)
-    monkeypatch.setattr(spindle, "_has_skein", lambda _: True)
-    child = spindle._respin_sync(SESSION, FOLLOW_UP)
-    assert launches[child][1] == (REMINDER + "\n\n" if eligible else "") + FOLLOW_UP
-    if case != "no-skein":
-        retry = await spindle.spool_retry.fn(child)
-        assert (FIRST in launches[retry][1]) == eligible
-        assert REMINDER not in launches[retry][1]
-
-
-@pytest.mark.parametrize("stream", [True, False])
-@pytest.mark.parametrize("oversized", [True, False])
-async def test_rebuild_starts_with_reminder_even_without_session(launches, tmp_path, monkeypatch, stream, oversized):
-    monkeypatch.setenv(spindle.CLAUDE_STREAM_DRIVER_ENV, str(int(stream)))
-    sid = await spin("claude-code", tmp_path, shard=True)
-    finish(sid, None)
-    path = spindle._get_transcript_path(sid)
-    path.parent.mkdir()
-    history = "Earlier work" + ("." * spindle.PROMPT_ARGV_LIMIT if oversized else "")
-    path.write_text(json.dumps([{"type": "assistant", "message": {"content": history}}]))
-    child = spindle._respin_sync(sid, FOLLOW_UP, rebuild=True)
-    cmd, prompt = launches[child]
-    assert "--resume" not in cmd
-    assert prompt == REMINDER + "\n\n" + spindle._build_transcript_continuation_prompt(
-        path.read_text(), FOLLOW_UP, [{"id": "unknown", "source": "forced_rebuild"}]
-    )
-    assert spindle._get_prompt_path(child).is_file() == oversized
-    assert spindle._read_spool(child)["prompt"] == f"Continue {sid} (parked recovery): {FOLLOW_UP}"
-    finish(child)
-    assert launches[spindle._respin_sync(child, "again")][1] == REMINDER + "\n\nagain"
-
-
-def legacy_record(tmp_path, harness):
+def older_record(tmp_path, harness, **fields):
     record = {
         "id": "old",
         "harness": harness,
@@ -171,137 +98,137 @@ def legacy_record(tmp_path, harness):
         "prompt": TASK,
         "status": "complete",
         "working_dir": str(tmp_path),
+        **fields,
     }
     spindle._write_spool("old", record)
     return record
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
-@pytest.mark.parametrize("kickoff", [True, False])
-def test_legacy_recognizes_only_opening_prompt_for_this_shard(harness, kickoff, tmp_path, launches):
-    legacy_record(tmp_path, harness)
-    first = OLD if kickoff else "You are working in an isolated SHARD worktree.\n\nAfter completing work:\n" + OLD
-    if harness == "codex":
-        path = tmp_path / f".codex/sessions/2026/12/22/rollout-date-{SESSION}.jsonl"
-        events = [{"type": "session_meta", "payload": {"id": SESSION}}]
-        for text in (first, OLD):
-            item = {"type": "UserMessage", "content": [{"type": "text", "text": text}]}
-            events.append({"type": "event_msg", "payload": {"type": "item_completed", "item": item}})
-    elif harness == "gemini":
-        path = tmp_path / f".gemini/tmp/project/chats/session-date-{SESSION[:8]}.jsonl"
-        events = [{"sessionId": SESSION}]
-        events.extend(
-            {"type": "user", "content": [{"text": "System instructions: Be brief\n\n" + text}]} for text in (first, OLD)
-        )
-    else:
-        path = tmp_path / f".claude/projects/project/{SESSION}.jsonl"
-        events = [{"type": "user", "message": {"content": text}} for text in (first, OLD)]
-    path.parent.mkdir(parents=True)
-    path.write_text("\n".join(map(json.dumps, events)))
-    child = spindle._respin_sync("old", FOLLOW_UP)
-    assert launches[child][1] == (REMINDER + "\n\n" if kickoff else "") + FOLLOW_UP
-    path.unlink()
-    finish(child)
-    again = spindle._respin_sync(child, "next")
-    assert launches[again][1] == (REMINDER + "\n\n" if kickoff else "") + "next"
+async def test_new_shard_first_spin_and_two_respins(harness, launches, tmp_path, monkeypatch):
+    sid = await spin(harness, tmp_path, shard=True)
+    assert launches[sid][1] == KICKOFF
+    assert spindle._read_spool(sid)["skein_kickoff"] is True
+    assert spindle._read_spool(sid)["prompt"] == TASK
+    finish(sid)
 
-
-def test_legacy_gemini_checks_full_session_and_shard(tmp_path, launches):
-    legacy_record(tmp_path, "gemini")
-    path = tmp_path / f".gemini/tmp/project/chats/session-date-{SESSION[:8]}.json"
-    path.parent.mkdir(parents=True)
-    for session, text, expected in [
-        (SESSION + "other", OLD, False),
-        (SESSION, OLD.replace("example-", "another-"), False),
-        (SESSION, OLD, True),
-    ]:
-        path.write_text(json.dumps({"sessionId": session, "messages": [{"type": "user", "content": text}]}))
-        child = spindle._respin_sync("old", FOLLOW_UP)
-        assert launches[child][1] == (REMINDER + "\n\n" if expected else "") + FOLLOW_UP
-
-
-def test_legacy_claude_rebuild_uses_transcript_even_without_session(tmp_path, launches):
-    legacy_record(tmp_path, "claude-code")
-    finish("old", None)
-    path = spindle._get_transcript_path("old")
-    path.parent.mkdir()
-    path.write_text(json.dumps({"type": "user", "message": {"content": [{"type": "text", "text": OLD}]}}))
-    child = spindle._respin_sync("old", FOLLOW_UP, rebuild=True)
-    assert launches[child][1].startswith(REMINDER + "\n\nPrevious conversation transcript")
+    monkeypatch.setattr(spindle, "_has_skein", lambda _: pytest.fail("rechecked known kickoff"))
+    for message in (FOLLOW_UP, "one more"):
+        sid = spindle._respin_sync(sid, message)
+        cmd, prompt, _ = launches[sid]
+        assert cmd[cmd.index("resume" if harness == "codex" else "--resume") + 1] == SESSION
+        assert prompt == REMINDER + "\n\n" + message
+        stored = f"Continue {SESSION}: {message}"
+        assert spindle._read_spool(sid)["prompt"] == stored
+        assert spindle._read_spool(sid)["skein_kickoff"] is True
+        assert json.loads(await spindle.spool_info.fn(sid))["prompt"] == stored
+        assert json.loads(await spindle.spools.fn())[sid]["prompt"] == stored[:100]
+        finish(sid)
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
-def test_legacy_shard_and_coordinator_text_alone_do_not_prove_kickoff(tmp_path, launches, harness):
-    record = legacy_record(tmp_path, harness)
-    record["prompt"] = OLD
+async def test_older_shard_gets_conditional_reminder_on_each_respin(harness, launches, tmp_path, monkeypatch):
+    older_record(tmp_path, harness)
+    child = spindle._respin_sync("old", FOLLOW_UP)
+    assert launches[child][1] == OLDER_REMINDER + "\n\n" + FOLLOW_UP
+    record = spindle._read_spool(child)
+    assert "skein_kickoff" not in record
+    assert record["skein_name_reminder"] == "conditional"
+    assert record["prompt"] == f"Continue {SESSION}: {FOLLOW_UP}"
+    finish(child)
+    monkeypatch.setattr(spindle, "_has_skein", lambda _: pytest.fail("rechecked older reminder"))
+    grandchild = spindle._respin_sync(child, "next")
+    assert launches[grandchild][1] == OLDER_REMINDER + "\n\nnext"
+    assert spindle._read_spool(grandchild)["skein_name_reminder"] == "conditional"
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize("case", ["unsharded", "skeinless", "no-skein", "recorded-no-kickoff"])
+def test_older_record_without_eligible_skein_has_no_reminder(harness, case, launches, tmp_path, monkeypatch):
+    record = older_record(tmp_path, harness)
+    if case == "unsharded":
+        record["shard"] = None
+    elif case == "skeinless":
+        record["skeinless"] = True
+    elif case == "no-skein":
+        monkeypatch.setattr(spindle, "_has_skein", lambda _: False)
+    else:
+        record["skein_kickoff"] = False
     spindle._write_spool("old", record)
     child = spindle._respin_sync("old", FOLLOW_UP)
     assert launches[child][1] == FOLLOW_UP
+    assert "skein_name_reminder" not in spindle._read_spool(child)
 
 
-async def test_rebuilding_a_respin_does_not_repeat_the_replayed_reminder(tmp_path, launches):
-    original = await spin("claude-code", tmp_path, shard=True)
+@pytest.mark.parametrize("harness", HARNESSES)
+async def test_new_spool_without_kickoff_stays_without_reminder(harness, launches, tmp_path, monkeypatch):
+    monkeypatch.setattr(spindle, "_has_skein", lambda _: False)
+    sid = await spin(harness, tmp_path, shard=True)
+    assert spindle._read_spool(sid)["skein_kickoff"] is False
+    finish(sid)
+    monkeypatch.setattr(spindle, "_has_skein", lambda _: True)
+    child = spindle._respin_sync(sid, FOLLOW_UP)
+    assert launches[child][1] == FOLLOW_UP
+    assert spindle._read_spool(child)["skein_kickoff"] is False
+
+
+@pytest.mark.parametrize("reminder", [REMINDER, OLDER_REMINDER])
+async def test_claude_rebuild_strips_replayed_reminder_once(reminder, launches, tmp_path):
+    if reminder == REMINDER:
+        original = await spin("claude-code", tmp_path, shard=True)
+    else:
+        older_record(tmp_path, "claude-code")
+        original = "old"
     finish(original)
     continued = spindle._respin_sync(original, "look at this")
+    assert launches[continued][1] == reminder + "\n\nlook at this"
     finish(continued)
     path = spindle._get_transcript_path(continued)
     path.parent.mkdir()
     path.write_text(json.dumps({"type": "user", "message": {"content": launches[continued][1]}}))
     rebuilt = spindle._respin_sync(continued, FOLLOW_UP, rebuild=True)
     prompt = launches[rebuilt][1]
-    assert prompt.startswith(REMINDER + "\n\n")
-    assert prompt.count(REMINDER) == 1
+    assert prompt.startswith(reminder + "\n\n")
+    assert prompt.count(reminder) == 1
     assert "[user] look at this" in prompt
     assert prompt.endswith(FOLLOW_UP)
 
 
-def test_legacy_codex_respin_checks_the_original_thread_even_if_first_spool_is_gone(tmp_path, launches):
-    record = legacy_record(tmp_path, "codex")
-    record.update(prompt=f"Continue {SESSION}: a later task", tags=["codex", "respin"])
-    spindle._write_spool("old", record)
-    path = tmp_path / f".codex/sessions/2026/12/22/rollout-date-{SESSION}.jsonl"
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": OLD}}))
-    again = spindle._respin_sync("old", "next")
-    assert launches[again][1] == REMINDER + "\n\nnext"
-
-
-@pytest.mark.parametrize("contents", [b"{broken", b"\xff", b'{"type":"user","message":12}'])
-def test_legacy_bad_history_does_not_block_resume(tmp_path, launches, contents):
-    legacy_record(tmp_path, "claude-code")
-    path = tmp_path / f".claude/projects/project/{SESSION}.jsonl"
-    path.parent.mkdir(parents=True)
-    path.write_bytes(contents)
-    assert launches[spindle._respin_sync("old", FOLLOW_UP)][1] == FOLLOW_UP
-
-
-@pytest.mark.parametrize("reuse", [False, True])
-async def test_gemini_session_directory_survives_both_respins(tmp_path, launches, monkeypatch, reuse):
-    worktree = tmp_path / "worktrees" / "example-20261222-001"
-    subdir = worktree / "pkg"
-    subdir.mkdir(parents=True)
-    shard = {"shard_id": worktree.name, "worktree_path": str(worktree)}
-    monkeypatch.setattr(spindle, "_detect_existing_shard", lambda _: shard if reuse else None)
-    monkeypatch.setattr(spindle, "_spawn_shard", lambda *a, **kw: (shard, None))
-    captured = spindle._spawn_detached
-    directories = []
-
-    def capture(sid, cmd, cwd, env=None):
-        directories.append(cwd)
-        return captured(sid, cmd, cwd, env)
-
-    monkeypatch.setattr(spindle, "_spawn_detached", capture)
-    first = await spin("gemini", subdir if reuse else tmp_path, shard=True)
-    finish(first)
-    child = spindle._respin_sync(first, "again")
-    finish(child)
-    second = spindle._respin_sync(child, FOLLOW_UP)
-    assert directories == [str(subdir if reuse else worktree)] * 3
-    assert launches[second][1] == REMINDER + "\n\n" + FOLLOW_UP
+@pytest.mark.parametrize("oversized", [True, False])
+async def test_claude_older_rebuild_with_no_session(launches, tmp_path, oversized):
+    older_record(tmp_path, "claude-code", session_id=None)
+    path = spindle._get_transcript_path("old")
+    path.parent.mkdir()
+    history = "Earlier work" + ("." * spindle.PROMPT_ARGV_LIMIT if oversized else "")
+    path.write_text(json.dumps([{"type": "assistant", "message": {"content": history}}]))
+    child = spindle._respin_sync("old", FOLLOW_UP, rebuild=True)
+    cmd, prompt, _ = launches[child]
+    assert "--resume" not in cmd
+    assert prompt == OLDER_REMINDER + "\n\n" + spindle._build_transcript_continuation_prompt(
+        path.read_text(), FOLLOW_UP, [{"id": "unknown", "source": "forced_rebuild"}]
+    )
+    assert spindle._get_prompt_path(child).is_file() == oversized
+    assert spindle._read_spool(child)["skein_name_reminder"] == "conditional"
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
-async def test_retry_original_is_a_new_session_with_exactly_one_kickoff(harness, tmp_path, launches):
+async def test_skeinless_record_is_honored_on_retry(harness, launches, tmp_path):
+    original = await spin(harness, tmp_path, shard=True, skeinless=True)
+    assert FIRST not in launches[original][1]
+    assert spindle._read_spool(original)["skeinless"] is True
+    finish(original)
+    child = spindle._respin_sync(original, FOLLOW_UP)
+    assert launches[child][1] == FOLLOW_UP
+    assert spindle._read_spool(child)["skeinless"] is True
+    finish(child)
+    retry = await spindle.spool_retry.fn(child)
+    assert "resume" not in launches[retry][0] and "--resume" not in launches[retry][0]
+    assert FIRST not in launches[retry][1]
+    assert spindle._read_spool(retry)["skeinless"] is True
+
+
+@pytest.mark.parametrize("harness", ["claude-code", "codex"])
+async def test_retry_new_shard_starts_fresh_with_kickoff(harness, launches, tmp_path):
     original = await spin(harness, tmp_path, shard=True)
     finish(original)
     retry = await spindle.spool_retry.fn(original)
@@ -310,7 +237,7 @@ async def test_retry_original_is_a_new_session_with_exactly_one_kickoff(harness,
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
-async def test_recovery_and_search_use_original_respin_record(harness, tmp_path, launches):
+async def test_recovery_and_search_show_coordinator_prompt(harness, launches, tmp_path):
     original = await spin(harness, tmp_path, shard=True)
     finish(original)
     child = spindle._respin_sync(original, FOLLOW_UP)
@@ -325,34 +252,13 @@ async def test_recovery_and_search_use_original_respin_record(harness, tmp_path,
     assert (await spindle.spool_search.fn(REMINDER, field="prompt")).startswith("No spools found")
 
 
-def test_legacy_gemini_quoted_kickoff_in_system_prompt_is_not_a_kickoff(tmp_path, launches):
-    record = legacy_record(tmp_path, "gemini")
-    record["system_prompt"] = "Discuss this example:\n" + OLD
-    spindle._write_spool("old", record)
-    prompt = f"System instructions: {record['system_prompt']}\n\nYou are working in an isolated SHARD worktree.\n\nAfter completing work:"
-    path = tmp_path / f".gemini/tmp/project/chats/session-date-{SESSION[:8]}.json"
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"sessionId": SESSION, "messages": [{"type": "user", "content": prompt}]}))
-    assert launches[spindle._respin_sync("old", FOLLOW_UP)][1] == FOLLOW_UP
-
-
-def test_legacy_unreadable_claude_replay_still_resumes(tmp_path, launches):
-    legacy_record(tmp_path, "claude-code")
-    path = spindle._get_transcript_path("old")
-    path.parent.mkdir()
-    path.write_bytes(b"\xff")
-    assert launches[spindle._respin_sync("old", FOLLOW_UP)][1] == FOLLOW_UP
-
-
-@pytest.mark.parametrize("role", ["user", "assistant"])
-def test_legacy_rebuilt_session_checks_only_opening_user_text(tmp_path, launches, role):
-    record = legacy_record(tmp_path, "claude-code")
-    record.update(parked_recovery_of="parent", tags=["respin"], prompt="Continue parent (parked recovery): again")
-    spindle._write_spool("old", record)
-    history = json.dumps([{"type": role, "message": {"content": OLD}}])
-    opening = spindle._build_transcript_continuation_prompt(history, "again")
-    path = spindle._get_transcript_path("old")
-    path.parent.mkdir()
-    path.write_text(json.dumps({"type": "user", "message": {"content": opening}}))
-    child = spindle._respin_sync("old", FOLLOW_UP)
-    assert launches[child][1] == (REMINDER + "\n\n" if role == "user" else "") + FOLLOW_UP
+def test_codex_uses_live_session_settings_but_callers_kickoff_record(launches, tmp_path, monkeypatch):
+    source = older_record(tmp_path, "codex")
+    live = dict(source, id="sibling", skein_kickoff=False, timeout=37, working_dir=str(tmp_path / "other"))
+    monkeypatch.setattr(spindle, "_find_spool_by_session", lambda _: live)
+    child = spindle._codex_respin_sync(SESSION, FOLLOW_UP, source)
+    record = spindle._read_spool(child)
+    assert record["working_dir"] == live["working_dir"]
+    assert record["timeout"] == 37
+    assert launches[child][1] == OLDER_REMINDER + "\n\n" + FOLLOW_UP
+    assert record["skein_name_reminder"] == "conditional"

@@ -362,9 +362,9 @@ new_id = completion["spool_id"]
 Claude Code, Codex and Gemini shard sessions that received SKEIN ignition
 instructions keep the same agent name across respins, even after retirement.
 Spindle adds a reminder to the harness input and leaves the stored prompt
-unchanged. For older spools, it checks the opening user message in the saved
-Claude transcript or the matching local provider session history. If it cannot
-verify the kickoff for that shard, it omits the reminder. `spool_retry` starts
+unchanged. For older shard spools without a recorded kickoff decision, it uses
+a conditional reminder when the project has SKEIN and the spool is not marked
+`skeinless`. That decision is carried into later respins. `spool_retry` starts
 a new session and applies the usual first-spin instructions.
 
 If Claude reports that the provider session is unavailable or expired, the respin terminates with that provider error. Antigravity respin is intentionally rejected because its contained history is disposable; start a fresh `spin()` or `spool_retry()` with the original task context.
