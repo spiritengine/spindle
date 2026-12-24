@@ -4396,7 +4396,7 @@ class TestGeminiHarness:
         assert "You are a math tutor" in combined
         assert "What is 2+2?" in combined
         if shard:
-            assert "2. Then: skein --agent NAME ready, using the name ignite printed" in combined
+            assert "2. Do what its ORIENT list says, and put the name it prints on every skein command: skein --agent NAME ..." in combined
             assert "3. Retire: skein --agent NAME torch && skein --agent NAME complete" in combined
 
     def test_gemini_spin_passes_env(self, tmp_path):
@@ -7359,7 +7359,7 @@ class TestShardSpawnPreamblesAndCodexCd:
         cmd = captured_cmd[0]
         prompt = _claude_prompt_from_cmd(cmd)
         assert "skein ready --name" not in prompt
-        assert "2. Then: skein --agent NAME ready, using the name ignite printed" in prompt
+        assert "2. Do what its ORIENT list says, and put the name it prints on every skein command: skein --agent NAME ..." in prompt
         assert "3. Retire: skein --agent NAME torch && skein --agent NAME complete" in prompt
 
     @_codex_shard_sandbox_starts()
@@ -7397,7 +7397,7 @@ class TestShardSpawnPreamblesAndCodexCd:
         assert cmd[cd_idx + 1] == str(fake_shard_path)
         prompt = cmd[-1]
         assert "skein ready --name" not in prompt
-        assert "2. Then: skein --agent NAME ready, using the name ignite printed" in prompt
+        assert "2. Do what its ORIENT list says, and put the name it prints on every skein command: skein --agent NAME ..." in prompt
         assert "3. Retire: skein --agent NAME torch && skein --agent NAME complete" in prompt
 
     @_codex_shard_sandbox_starts()

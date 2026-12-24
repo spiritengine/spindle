@@ -6365,7 +6365,7 @@ Your task:
 
 Before starting work, orient yourself with SKEIN:
 1. Run: skein ignite --message "{prompt[:100]}..."
-2. Then: skein --agent NAME ready, using the name ignite printed
+2. Do what its ORIENT list says, and put the name it prints on every skein command: skein --agent NAME ...
 
 Before each commit, and before any long or irreversible step, check for messages: timeout -k 2s 15s skein --agent NAME inbox
 On success, its last line is the command for the next check. Run it with the same timeout.
