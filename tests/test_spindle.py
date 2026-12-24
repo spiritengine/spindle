@@ -381,7 +381,7 @@ class TestPermissionProfiles:
         prompt = _claude_prompt_from_cmd(captured_cmd[0])
         assert "Write your final report to exactly" in prompt
         assert "git commit" not in prompt
-        assert "skein shard tender" not in prompt
+        assert "shard tender" not in prompt
 
     def test_research_shard_site_target_keeps_commit_preamble(self, tmp_path):
         """site-target research shards still keep shard commit and tender instructions."""
@@ -417,7 +417,7 @@ class TestPermissionProfiles:
         prompt = _claude_prompt_from_cmd(captured_cmd[0])
         assert "You are a research agent." in prompt
         assert "git commit" in prompt
-        assert "skein shard tender" in prompt
+        assert "skein --agent NAME shard tender" in prompt
 
     def test_auto_permission_resolves_to_none_tools_no_shard(self):
         """auto permission: no allowlist (classifier governs), no shard."""
@@ -4396,7 +4396,10 @@ class TestGeminiHarness:
         assert "You are a math tutor" in combined
         assert "What is 2+2?" in combined
         if shard:
-            assert "2. Do what its ORIENT list says, and put the name it prints on every skein command: skein --agent NAME ..." in combined
+            assert (
+                "2. Do what its ORIENT list says, and put the name it prints on every skein command: skein --agent NAME ..."
+                in combined
+            )
             assert "3. Retire: skein --agent NAME torch && skein --agent NAME complete" in combined
 
     def test_gemini_spin_passes_env(self, tmp_path):
@@ -7359,7 +7362,10 @@ class TestShardSpawnPreamblesAndCodexCd:
         cmd = captured_cmd[0]
         prompt = _claude_prompt_from_cmd(cmd)
         assert "skein ready --name" not in prompt
-        assert "2. Do what its ORIENT list says, and put the name it prints on every skein command: skein --agent NAME ..." in prompt
+        assert (
+            "2. Do what its ORIENT list says, and put the name it prints on every skein command: skein --agent NAME ..."
+            in prompt
+        )
         assert "3. Retire: skein --agent NAME torch && skein --agent NAME complete" in prompt
 
     @_codex_shard_sandbox_starts()
@@ -7397,7 +7403,10 @@ class TestShardSpawnPreamblesAndCodexCd:
         assert cmd[cd_idx + 1] == str(fake_shard_path)
         prompt = cmd[-1]
         assert "skein ready --name" not in prompt
-        assert "2. Do what its ORIENT list says, and put the name it prints on every skein command: skein --agent NAME ..." in prompt
+        assert (
+            "2. Do what its ORIENT list says, and put the name it prints on every skein command: skein --agent NAME ..."
+            in prompt
+        )
         assert "3. Retire: skein --agent NAME torch && skein --agent NAME complete" in prompt
 
     @_codex_shard_sandbox_starts()
