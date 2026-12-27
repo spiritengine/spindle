@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import antigravity
+from .model_visibility import observed_model
 from .namespace_owner import (
     MalformedControlReceipt,
     NamespaceIdentity,
@@ -1082,6 +1083,9 @@ def _run_shard_discovery(record: dict) -> None:
 def _apply_projection(record: dict, projection: TerminalProjection, captured: CapturedOwnerEpisodeEvidence) -> dict:
     """Build the one atomic terminal plus intent record."""
     value = dict(record)
+    if captured.output["stdout"]:
+        value["observed_model"] = observed_model(record, captured.output["stdout"])
+    value.pop("_codex_cursor", None)
     value.update(
         {
             "status": projection.status,
@@ -2124,7 +2128,9 @@ def finalize_legacy_spool(spool_id: str, record: dict) -> bool:
         exit_code = _normalise_exit(spindle._read_exit_code(spool_id))
     proposal = _natural_proposal(record, stdout, stderr, exit_code)
     value = dict(record)
+    value.pop("_codex_cursor", None)
     value.update(
+        observed_model=observed_model(record, stdout),
         status=proposal["status"],
         error=proposal["error"],
         error_kind=proposal["error_kind"],

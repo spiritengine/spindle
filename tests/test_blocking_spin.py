@@ -132,12 +132,14 @@ async def test_spools_exposes_discovery_fields(launch_store):
     assert record["tags"] == ["unique-review"]
     assert record["working_dir"] == "/project"
     assert record["harness"] == "claude-code"
+    assert record["observed_model"] is None
 
 
-def test_cli_spools_keeps_original_fields(launch_store):
+def test_cli_spools_adds_observation_to_original_fields(launch_store):
     spindle._spin_sync()
     record = json.loads(spindle._spools_sync())[launch_store[0]]
-    assert set(record) == {"status", "prompt", "created_at", "session_id"}
+    assert set(record) == {"status", "prompt", "created_at", "session_id", "observed_model"}
+    assert record["observed_model"] is None
 
 
 async def test_concurrent_blocking_calls(launch_store):
