@@ -314,6 +314,24 @@ completion = spin(prompt="Create a user model", harness="codex", working_dir="/p
 next_completion = respin(completion["spool_id"], "Add validation methods to the user model")
 ```
 
+`codex exec resume` receives no model override. Codex can select another
+model under its current settings even when the first spin used a pin.
+Compare `observed_model` on the two spool IDs with `spindle spools` or MCP
+`spools()`. The optional `model` in `spool_info` retains its launch meaning.
+
+Codex 0.170's JSON stream marks each turn and gives the thread ID. At
+finalization Spindle checks the matching rollout in the child's
+`$CODEX_HOME/sessions` (default `~/.codex/sessions`). It matches new
+`task_started` events to the stream and reads `turn_context.model` for
+the last turn by turn ID. A respin starts at the previous end of the same
+file, even across dates. Spindle copies no rollout text into the spool.
+
+Lookup covers the UUIDv7 thread creation date in UTC and the two adjacent
+dates for local time, up to 4,096 entries per day, a 512 KiB header and
+16 MiB of new rollout data. Missing, ambiguous, malformed or oversized
+evidence leaves `observed_model` null. A missing observation has no effect
+on success or failure.
+
 ### With Timeout
 
 ```python

@@ -386,6 +386,17 @@ spools()                       # live spools, including older ones with preserve
 spools(include_archived=True)  # also spools archived after a week untouched
 ```
 
+`spindle spools`, MCP `spools()` and `spool_info(id)` show `observed_model`,
+the model the harness reported for that execution. Spindle saves it when
+the spool finishes. JSON shows `null` while it runs, for older records and
+when the evidence is missing or ambiguous. `spindle spools --human` shows
+`unknown` in those cases.
+
+The optional `model` in the full record still describes launch selection.
+For example, a Codex spin pinned to `gpt-6.2-astra` can have a respin that
+reports `gpt-6.3-astra`. Each has its own observation. Codex resume still
+uses the CLI's current settings. See [what each harness reports](docs/MULTI_HARNESS_GUIDE.md#observed-models).
+
 ### Large results
 
 Most results are small and return whole. Very long results (over ~50K chars)
@@ -863,6 +874,8 @@ Spools persist to `~/.spindle/spools/{spool_id}.json`:
   "prompt": "...",
   "result": "...",
   "session_id": "...",
+  "model": "sonnet",
+  "observed_model": "claude-sonnet-5-5",
   "permission": "careful",
   "allowed_tools": "...",
   "tags": ["batch-1"],

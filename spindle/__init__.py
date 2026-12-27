@@ -113,6 +113,7 @@ else:
 from . import antigravity  # noqa: E402
 from ._version import __version__  # noqa: E402
 from .archive_locations import SPOOL_ARCHIVE_DIRNAME, archive_location_guard  # noqa: E402
+from .model_visibility import codex_cursor  # noqa: E402
 from .namespace_owner import (  # noqa: E402
     OWNER_ARTIFACT_SUFFIXES,
     LegacyAuthority,
@@ -3302,6 +3303,7 @@ def _try_reserve_slot_and_create(
                 spool = {
                     "id": spool_id,
                     "status": initial_status,
+                    "observed_model": None,
                     "created_at": datetime.now().isoformat(),
                     "spool_schema_version": SPOOL_SCHEMA_VERSION,
                     "launcher_pid": os.getpid(),
@@ -3563,6 +3565,8 @@ def _start_spool_process(
     with _worktree_lock(worktree_path) as acquired:
         if not acquired:
             return f"Error: Could not lock shard worktree for spool {spool_id} startup"
+        if spool.get("harness") == "codex":
+            spool["_codex_cursor"] = codex_cursor(env, cwd, spool.get("session_id"))
         if not _prepare_pending_spool_for_spawn(spool):
             return f"Error: Spool {spool_id} was finalized before process startup completed"
         try:
@@ -7276,8 +7280,8 @@ def _spools_sync(include_discovery: bool = False, include_archived: bool = False
     """Synchronous implementation of spools.
 
     include_discovery adds tags, working_dir and harness for the MCP tool, where
-    an agent waiting on a blocking spin finds its spool by tag. The CLI keeps
-    its original row fields.
+    an agent waiting on a blocking spin finds its spool by tag. Both listings
+    read observations from the record, including for archived spools.
     include_archived adds archived spools, which reads the whole archive.
     """
     _run_store_maintenance()
@@ -7289,6 +7293,7 @@ def _spools_sync(include_discovery: bool = False, include_archived: bool = False
             "prompt": spool.get("prompt", "")[:100],
             "created_at": spool.get("created_at"),
             "session_id": spool.get("session_id"),
+            "observed_model": spool.get("observed_model"),
         }
         if include_discovery:
             entry["tags"] = spool.get("tags", [])
@@ -7519,7 +7524,8 @@ async def spools(include_archived: bool = False) -> str:
 
     Returns:
         JSON object keyed by spool ID, with status, prompt, tags, working_dir,
-        harness, created_at and session_id. Find a pending blocking spin by its
+        harness, created_at, session_id and observed_model (null until the
+        harness identifies it at finalization). Find a pending blocking spin by its
         caller-chosen unique tag; tags are not aliases or guaranteed unique.
     """
     import asyncio
@@ -9779,7 +9785,8 @@ async def spool_info(spool_id: str) -> str:
     Get detailed information about a spool for debugging.
 
     Shows complete spool metadata including session_id, transcript availability,
-    working_dir, timestamps, and other internal state.
+    working_dir, timestamps and observed_model (null if unknown). The optional
+    model field describes launch selection and can differ from observed_model.
 
     Args:
         spool_id: The spool_id to inspect
@@ -9794,6 +9801,7 @@ async def spool_info(spool_id: str) -> str:
     if not spool:
         return _unknown_spool_error(spool_id)
 
+    spool.setdefault("observed_model", None)
     # Add transcript availability info
     if spool.get("session_id"):
         spool["_transcript_available"] = False
@@ -10773,6 +10781,7 @@ def _persist_codex_sandbox_refusal(
                     "id": spool_id,
                     **metadata,
                     "status": "error",
+                    "observed_model": None,
                     "result": None,
                     "error": message,
                     "created_at": now,
@@ -15593,14 +15602,14 @@ def main():
             if not spools_data:
                 print("No spools found")
             else:
-                print(f"{'ID':<12} {'Status':<10} {'Prompt':<50}")
-                print("-" * 72)
+                print(f"{'ID':<12} {'Status':<10} {'Observed model':<24} Prompt")
+                print("-" * 98)
                 for spool_id, info in spools_data.items():
                     status = info.get("status", "unknown")
                     prompt = info.get("prompt", "")[:47]
                     if len(info.get("prompt", "")) > 47:
                         prompt += "..."
-                    print(f"{spool_id:<12} {status:<10} {prompt}")
+                    print(f"{spool_id:<12} {status:<10} {info.get('observed_model') or 'unknown':<24} {prompt}")
         else:
             print(result)
         sys.exit(0)

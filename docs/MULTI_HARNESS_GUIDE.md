@@ -632,6 +632,27 @@ spin_wait("id1,id2,id3")
 
 Non-default harness spools are automatically tagged with their harness name ("codex", "gemini", "kimi") for easy filtering.
 
+### Observed models
+
+Read `observed_model` in `spools()`, `spindle spools` or `spool_info(id)`.
+The value is a harness report. A provider can route a request internally
+without exposing the underlying model. Spindle stores the observation once
+at finalization, including on failures when evidence is available.
+
+- Codex reports the model in the [rollout for this turn](CODEX_SETUP.md#session-continuity).
+- Claude Code uses the last main assistant message's `message.model`.
+  Spindle ignores replay and subagent messages. It can also use a single
+  model in result `modelUsage` or the harness's `system/init` model.
+- Gemini reports usage in `stats.models`. Spindle uses a single main model
+  or a sole model when roles are unavailable.
+- Antigravity reports `init.model` at startup.
+- Kimi Code's captured prompt stream has no reliable model identifier.
+
+Unknown is JSON `null` or `unknown` in `spindle spools --human`. Listings
+read saved observations, including for archived records. They do not search
+session history or backfill old spools. Launch selection, retries and the
+`spin`, `respin`, `wait` and `unspool` results are unchanged.
+
 ## Concurrency Limits
 
 **All harnesses share the same concurrency limit:** 15 spools maximum.

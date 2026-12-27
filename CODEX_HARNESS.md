@@ -123,6 +123,7 @@ Codex spools include a `harness` field set to "codex" to distinguish them from C
   "prompt": "Write a CSV parser",
   "working_dir": "/path/to/project",
   "model": "gpt-6.2-sol",
+  "observed_model": null,
   "sandbox": "workspace-write",
   "tags": ["codex", "csv"],
   "session_id": null,
@@ -134,6 +135,10 @@ Codex spools include a `harness` field set to "codex" to distinguish them from C
 ### Session Continuity
 
 The harness uses `codex exec resume <session_id>` to continue conversations. Session IDs are extracted from the Codex CLI JSON output and stored in the spool metadata.
+
+Resume leaves model selection to Codex. Read `observed_model` on each
+finished spool to see the model reported for that turn, or `null` when
+unknown. See [evidence and limits](docs/CODEX_SETUP.md#session-continuity).
 
 ### Integration with Spindle
 
